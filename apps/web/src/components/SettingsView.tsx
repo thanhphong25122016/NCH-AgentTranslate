@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   ExternalLink,
@@ -20,6 +20,7 @@ import {
 import {
   api,
   getClientApiKeys,
+  getRuntimeMode,
   getStoredServerUrl,
   saveClientApiKey,
   setStoredServerUrl,
@@ -40,6 +41,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenLogin,
   onUpdated,
 }) => {
+  const isStandalone = getRuntimeMode() === 'standalone';
   const isAdmin = currentUser?.role === 'admin';
   const [serverUrl, setServerUrl] = useState(getStoredServerUrl());
   const [engineMode, setEngineMode] = useState<EngineMode>(settings.engineMode);
@@ -60,11 +62,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [saveModeByProvider, setSaveModeByProvider] = useState<
     Record<AIProviderId, 'server' | 'local'>
   >({
-    gemini: isAdmin ? 'server' : 'local',
-    openai: isAdmin ? 'server' : 'local',
-    claude: isAdmin ? 'server' : 'local',
-    grok: isAdmin ? 'server' : 'local',
-    custom: isAdmin ? 'server' : 'local',
+    gemini: !isStandalone && isAdmin ? 'server' : 'local',
+    openai: !isStandalone && isAdmin ? 'server' : 'local',
+    claude: !isStandalone && isAdmin ? 'server' : 'local',
+    grok: !isStandalone && isAdmin ? 'server' : 'local',
+    custom: !isStandalone && isAdmin ? 'server' : 'local',
   });
   const [modelDrafts, setModelDrafts] = useState<Record<AIProviderId, string>>(() => ({
     gemini: settings.providers.gemini.model,
@@ -73,6 +75,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     grok: settings.providers.grok.model,
     custom: settings.providers.custom.model,
   }));
+
+  useEffect(() => {
+    setModelDrafts({
+      gemini: settings.providers.gemini.model,
+      openai: settings.providers.openai.model,
+      claude: settings.providers.claude.model,
+      grok: settings.providers.grok.model,
+      custom: settings.providers.custom.model,
+    });
+  }, [settings]);
+
   const [baseUrlDraft, setBaseUrlDraft] = useState(
     settings.providers.custom.baseUrl || 'http://localhost:11434/v1'
   );
@@ -124,7 +137,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setKeyDrafts({});
       setClientKeys(getClientApiKeys());
       onUpdated(updated);
-      setStatusMsg('Đã lưu cấu hình hệ thống & mã hóa API Key an toàn.');
+      setStatusMsg(
+        isStandalone
+          ? 'Đã lưu cấu hình & API Key trên trình duyệt này. Có thể bắt đầu phiên dịch ngay!'
+          : 'Đã lưu cấu hình hệ thống & mã hóa API Key an toàn.'
+      );
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Lỗi lưu cấu hình');
     } finally {
@@ -135,17 +152,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleTestProvider = async (pid: AIProviderId) => {
     setTestingProvider(pid);
     try {
+      const draftKey = keyDrafts[pid]?.trim();
       const res = await api.testProvider({
         provider: pid,
-        apiKey: keyDrafts[pid]?.trim() || clientKeys[pid],
+        apiKey: draftKey || clientKeys[pid],
         model: modelDrafts[pid],
         baseUrl: pid === 'custom' ? baseUrlDraft.trim() : undefined,
       });
+      const extraHint =
+        res.ok && draftKey ? ' (Nhớ bấm "Lưu tất cả cài đặt" ở góc trên phải để lưu Key)' : '';
       setTestResults((prev) => ({
         ...prev,
         [pid]: {
           ok: res.ok,
-          message: res.message,
+          message: `${res.message}${extraHint}`,
           latencyMs: res.latencyMs,
           sample: res.sampleReply,
         },
@@ -429,19 +449,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <select
-                    value={saveModeByProvider[pid]}
-                    onChange={(e) =>
-                      setSaveModeByProvider((prev) => ({
-                        ...prev,
-                        [pid]: e.target.value as 'server' | 'local',
-                      }))
-                    }
-                    style={{ fontSize: 12, padding: '5px 8px', borderRadius: 8, border: '1px solid var(--border-strong)' }}
-                  >
-                    <option value="server">Lưu mã hóa trên Máy chủ (dùng chung)</option>
-                    <option value="local">Chỉ lưu trên máy cá nhân này</option>
-                  </select>
+                  {isStandalone ? (
+                    <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                      Lưu cục bộ trên trình duyệt này
+                    </span>
+                  ) : (
+                    <select
+                      value={saveModeByProvider[pid]}
+                      onChange={(e) =>
+                        setSaveModeByProvider((prev) => ({
+                          ...prev,
+                          [pid]: e.target.value as 'server' | 'local',
+                        }))
+                      }
+                      style={{ fontSize: 12, padding: '5px 8px', borderRadius: 8, border: '1px solid var(--border-strong)' }}
+                    >
+                      <option value="server">Lưu mã hóa trên Máy chủ (dùng chung)</option>
+                      <option value="local">Chỉ lưu trên máy cá nhân này</option>
+                    </select>
+                  )}
 
                   <div style={{ display: 'flex', gap: 6 }}>
                     {(status.hasServerKey || hasLocal) && (

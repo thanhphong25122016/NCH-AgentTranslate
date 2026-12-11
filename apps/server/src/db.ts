@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
   AI_PROVIDER_CATALOG,
+  normalizeGeminiModel,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
   type AIProviderId,
@@ -579,6 +580,8 @@ export class TranslateDatabase {
           ...(parsed.providers?.[id] ?? {}),
         };
       }
+      mergedProviders.gemini.model = normalizeGeminiModel(mergedProviders.gemini.model);
+      mergedProviders.gemini.sttModel = normalizeGeminiModel(mergedProviders.gemini.sttModel);
       return {
         ...defaults,
         ...parsed,
@@ -708,13 +711,15 @@ export class TranslateDatabase {
           doc.providers[id].encryptedKey = encryptSecret(update.apiKey.trim(), this.masterKey);
         }
         if (typeof update.model === 'string' && update.model.trim()) {
-          doc.providers[id].model = update.model.trim();
+          doc.providers[id].model =
+            id === 'gemini' ? normalizeGeminiModel(update.model) : update.model.trim();
         }
         if (typeof update.liveModel === 'string' && update.liveModel.trim()) {
           doc.providers[id].liveModel = update.liveModel.trim();
         }
         if (typeof update.sttModel === 'string' && update.sttModel.trim()) {
-          doc.providers[id].sttModel = update.sttModel.trim();
+          doc.providers[id].sttModel =
+            id === 'gemini' ? normalizeGeminiModel(update.sttModel) : update.sttModel.trim();
         }
         if (typeof update.baseUrl === 'string') {
           doc.providers[id].baseUrl = update.baseUrl.trim();

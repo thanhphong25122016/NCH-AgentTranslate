@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildMedicalSystemInstruction,
   matchGlossaryTerms,
+  normalizeGeminiModel,
   SEED_GLOSSARY_TERMS,
   type GlossaryTerm,
 } from './index.js';
@@ -61,4 +62,13 @@ test('matchGlossaryTerms highlights Latin, abbreviation, and CJK medical terms',
   const zhNames = zhMatches.map((m) => m.sourceTerm);
   assert.ok(zhNames.includes('法洛四联症'));
   assert.ok(zhNames.includes('儿科重症监护室'));
+});
+
+test('normalizeGeminiModel upgrades retired Gemini 2.x/3.5-flash IDs to active models', () => {
+  assert.equal(normalizeGeminiModel('gemini-2.5-flash'), 'gemini-3.5-flash-lite');
+  assert.equal(normalizeGeminiModel('models/gemini-2.5-flash'), 'gemini-3.5-flash-lite');
+  assert.equal(normalizeGeminiModel('gemini-2.0-flash'), 'gemini-3.5-flash-lite');
+  assert.equal(normalizeGeminiModel('gemini-3.5-flash'), 'gemini-3.6-flash');
+  assert.equal(normalizeGeminiModel('gemini-3.8-flash'), 'gemini-3.8-flash');
+  assert.equal(normalizeGeminiModel(''), 'gemini-3.5-flash-lite');
 });

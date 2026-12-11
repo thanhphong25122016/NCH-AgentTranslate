@@ -3,6 +3,7 @@ import {
   buildMedicalSystemInstruction,
   LANGUAGES,
   matchGlossaryTerms,
+  normalizeGeminiModel,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
   type AIProviderId,
@@ -213,7 +214,18 @@ function getSettingsDoc(): StandaloneSettingsDoc {
       ...(stored.providers?.[id] ?? {}),
     };
   }
-  return { ...defaults, ...stored, providers: mergedProviders };
+  const prevGeminiModel = mergedProviders.gemini.model;
+  const prevGeminiStt = mergedProviders.gemini.sttModel;
+  mergedProviders.gemini.model = normalizeGeminiModel(prevGeminiModel);
+  mergedProviders.gemini.sttModel = normalizeGeminiModel(prevGeminiStt);
+  const nextDoc: StandaloneSettingsDoc = { ...defaults, ...stored, providers: mergedProviders };
+  if (
+    mergedProviders.gemini.model !== prevGeminiModel ||
+    mergedProviders.gemini.sttModel !== prevGeminiStt
+  ) {
+    writeJson('settings', nextDoc);
+  }
+  return nextDoc;
 }
 
 function encodePcm16Base64ToWavBase64(pcmBase64Chunks: string[], sampleRate = 16000): {
@@ -309,8 +321,9 @@ export async function callDirectBrowserAI(
   }
 
   if (creds.provider === 'gemini') {
+    const model = normalizeGeminiModel(creds.model);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      creds.model
+      model
     )}:generateContent?key=${encodeURIComponent(creds.apiKey)}`;
     const res = await fetch(url, {
       method: 'POST',
@@ -423,8 +436,9 @@ export async function callDirectGeminiAudioTranslate(params: {
     'Nếu không có giọng nói rõ ràng, trả về {"sourceText": "", "translatedText": ""}.',
   ].join('\n');
 
+  const model = normalizeGeminiModel(params.model);
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    params.model || 'gemini-2.5-flash'
+    model
   )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
 
   const res = await fetch(url, {
@@ -970,7 +984,10 @@ export const standaloneStore = {
         else if (typeof upd.apiKey === 'string' && upd.apiKey.trim()) {
           doc.providers[id].apiKey = upd.apiKey.trim();
         }
-        if (upd.model?.trim()) doc.providers[id].model = upd.model.trim();
+        if (upd.model?.trim()) {
+          doc.providers[id].model =
+            id === 'gemini' ? normalizeGeminiModel(upd.model) : upd.model.trim();
+        }
         if (typeof upd.baseUrl === 'string') doc.providers[id].baseUrl = upd.baseUrl.trim();
       }
     }
@@ -990,7 +1007,10 @@ export const standaloneStore = {
         payload.provider,
         payload.apiKey ? { [payload.provider]: payload.apiKey } : undefined
       );
-      if (payload.model) creds.model = payload.model;
+      if (payload.model) {
+        creds.model =
+          payload.provider === 'gemini' ? normalizeGeminiModel(payload.model) : payload.model;
+      }
       if (payload.baseUrl) creds.baseUrl = payload.baseUrl;
       const reply = await callDirectBrowserAI(
         creds,

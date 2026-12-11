@@ -86,14 +86,19 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
     id: 'gemini',
     name: 'Google Gemini',
     descriptionVi:
-      'Mặc định — Hỗ trợ nghe-dịch trực tiếp Gemini 4 Live Translate (có gói miễn phí thử nghiệm) và nạp thẳng Bộ từ điển Y khoa.',
+      'Mặc định — Hỗ trợ nghe-dịch trực tiếp Gemini 4 Live Translate và Gemini 3.5 Flash-Lite (có gói miễn phí thử nghiệm) nạp thẳng Bộ từ điển Y khoa.',
     supportsDirectAudio: true,
     supportsStt: true,
     supportsTextTranslation: true,
     defaultLiveModel: 'gemini-4-live-translate',
-    defaultSttModel: 'gemini-2.5-flash',
-    defaultTextModel: 'gemini-2.5-flash',
-    availableTextModels: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+    defaultSttModel: 'gemini-3.5-flash-lite',
+    defaultTextModel: 'gemini-3.5-flash-lite',
+    availableTextModels: [
+      'gemini-3.5-flash-lite',
+      'gemini-3.6-flash',
+      'gemini-3.8-flash',
+      'gemini-4-hydrogen',
+    ],
     keyGuideUrl: 'https://aistudio.google.com/apikey',
     keyPrefixHint: 'AIza...',
   },
@@ -152,6 +157,26 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
     keyPrefixHint: 'Tùy chọn',
   },
 };
+
+const DEPRECATED_GEMINI_MODEL_MIGRATIONS: Record<string, string> = {
+  'gemini-2.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-2.5-pro': 'gemini-3.8-flash',
+  'gemini-2.0-flash': 'gemini-3.5-flash-lite',
+  'gemini-2.0-flash-lite': 'gemini-3.5-flash-lite',
+  'gemini-1.5-flash': 'gemini-3.5-flash-lite',
+  'gemini-1.5-pro': 'gemini-3.8-flash',
+  'gemini-3.5-flash': 'gemini-3.6-flash',
+};
+
+/**
+ * Automatically migrates retired Gemini text/multimodal model IDs (e.g., gemini-2.5-flash)
+ * persisted in SQLite or browser localStorage to currently active Gemini API models.
+ */
+export function normalizeGeminiModel(model?: string): string {
+  const clean = (model ?? '').trim().replace(/^models\//, '');
+  if (!clean) return AI_PROVIDER_CATALOG.gemini.defaultTextModel;
+  return DEPRECATED_GEMINI_MODEL_MIGRATIONS[clean] ?? clean;
+}
 
 export type UserRole = 'admin' | 'editor' | 'viewer';
 

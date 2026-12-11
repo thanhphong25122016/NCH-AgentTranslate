@@ -14,7 +14,7 @@
   - Thu trực tiếp âm thanh cuộc họp **Zoom, MS Teams, Google Meet** chỉ với 1 nút bấm (`Zoom / Teams`).
   - Chế độ **Hội thoại 2 chiều (Q&A / Hội chẩn)** đảo chiều 1 chạm giữa bác sĩ Việt Nam và chuyên gia quốc tế.
 - **Đa hãng AI trong 1 ứng dụng:**
-  - **Google Gemini (`gemini-4-live-translate` / `gemini-2.5-flash`)** — *Mặc định, có gói miễn phí thử nghiệm, nạp thẳng từ điển Y khoa*.
+  - **Google Gemini (`gemini-4-live-translate` / `gemini-3.5-flash-lite`)** — *Mặc định, có gói miễn phí thử nghiệm, nạp thẳng từ điển Y khoa*.
   - **OpenAI GPT (`gpt-realtime-2.1` / `gpt-4.1-mini` / `gpt-4o-mini-transcribe`)**.
   - **Anthropic Claude (`claude-sonnet-4-5`)** — *Văn phong Y học tiếng Việt tự nhiên, học thuật*.
   - **xAI Grok (`grok-3-mini` / `grok-3`)**.

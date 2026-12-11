@@ -1,6 +1,7 @@
 import {
   buildMedicalSystemInstruction,
   LANGUAGES,
+  normalizeGeminiModel,
   type AIProviderId,
   type GlossaryTerm,
   type LanguageCode,
@@ -42,8 +43,9 @@ async function callGeminiText(
   userPrompt: string
 ): Promise<string> {
   if (!auth.apiKey) throw new Error('Chưa cấu hình API Key cho Google Gemini.');
+  const model = normalizeGeminiModel(auth.model);
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    auth.model
+    model
   )}:generateContent?key=${encodeURIComponent(auth.apiKey)}`;
 
   const res = await fetch(url, {
@@ -216,7 +218,7 @@ export async function transcribeAudioChunk(params: {
     if (!params.sttAuth.apiKey) {
       throw new Error('Chưa cấu hình API Key Google Gemini cho bộ nhận diện giọng nói (STT).');
     }
-    const model = params.sttAuth.sttModel || params.sttAuth.model || 'gemini-2.5-flash';
+    const model = normalizeGeminiModel(params.sttAuth.sttModel || params.sttAuth.model);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent?key=${encodeURIComponent(params.sttAuth.apiKey)}`;
@@ -319,7 +321,7 @@ export async function processAudioChunkPipeline(params: {
       terms: params.glossaryTerms,
     });
 
-    const model = params.translationAuth.model || 'gemini-2.5-flash';
+    const model = normalizeGeminiModel(params.translationAuth.model);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent?key=${encodeURIComponent(params.translationAuth.apiKey)}`;
@@ -444,16 +446,18 @@ export async function testProviderConnection(auth: ProviderAuth): Promise<{
   sampleReply?: string;
 }> {
   const startedAt = Date.now();
+  const effectiveModel =
+    auth.provider === 'gemini' ? normalizeGeminiModel(auth.model) : auth.model;
   try {
     const reply = await generateWithProvider(
-      auth,
+      { ...auth, model: effectiveModel },
       'You are a concise medical translator. Reply in Vietnamese only.',
       'Translate strictly to Vietnamese: Tetralogy of Fallot'
     );
     return {
       ok: true,
       latencyMs: Date.now() - startedAt,
-      message: `Kết nối ${auth.provider.toUpperCase()} (${auth.model}) thành công!`,
+      message: `Kết nối ${auth.provider.toUpperCase()} (${effectiveModel}) thành công!`,
       sampleReply: reply,
     };
   } catch (err) {

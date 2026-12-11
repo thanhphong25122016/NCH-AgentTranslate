@@ -517,7 +517,7 @@ const InterpreterWorkspace: React.FC = () => {
           const chunks = standalonePcmChunksRef.current.splice(0);
           void callDirectGeminiAudioTranslate({
             apiKey: geminiCreds.apiKey,
-            model: geminiCreds.model || 'gemini-2.5-flash',
+            model: geminiCreds.model || 'gemini-3.5-flash-lite',
             pcmBase64Chunks: chunks,
             sampleRate: 16000,
             sourceLang: src,
