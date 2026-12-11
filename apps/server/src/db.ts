@@ -376,7 +376,9 @@ export class TranslateDatabase {
       .prepare('UPDATE users SET last_login_at = ? WHERE id = ?')
       .run(now.toISOString(), row.id);
 
-    const updated = this.db.prepare('SELECT * FROM users WHERE id = ?').get(row.id) as DbUserRow;
+    const updated = this.db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(row.id) as unknown as DbUserRow;
     return {
       token,
       user: mapUserRow(updated),
