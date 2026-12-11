@@ -1,17 +1,24 @@
 import type {
   AIProviderId,
   AppSettings,
+  AuthSessionResponse,
+  AuthStatusResponse,
   ConferenceSession,
+  ContributionStatus,
   ForeignLanguageCode,
   GlossaryCategory,
+  GlossaryContribution,
   GlossaryTerm,
   LanguageCode,
   LiveRoomInfo,
   TranscriptSegment,
+  UserAccount,
+  UserRole,
 } from '@nch/shared';
 
 const SERVER_URL_STORAGE_KEY = 'nch_server_base_url';
 const CLIENT_KEYS_STORAGE_KEY = 'nch_client_api_keys';
+const AUTH_TOKEN_STORAGE_KEY = 'nch_auth_token';
 
 export function getStoredServerUrl(): string {
   try {
@@ -27,6 +34,26 @@ export function setStoredServerUrl(url: string): void {
     localStorage.removeItem(SERVER_URL_STORAGE_KEY);
   } else {
     localStorage.setItem(SERVER_URL_STORAGE_KEY, clean);
+  }
+}
+
+export function getAuthToken(): string {
+  try {
+    return (localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setAuthToken(token: string | null): void {
+  try {
+    if (!token?.trim()) {
+      localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    } else {
+      localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token.trim());
+    }
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -68,10 +95,12 @@ export function resolveWsUrl(): string {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
   const res = await fetch(`${resolveApiBase()}${path}`, {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers || {}),
     },
   });
@@ -96,6 +125,68 @@ export const api = {
       '/api/health'
     ),
 
+  // Auth
+  authMe: () => apiFetch<AuthStatusResponse>('/api/auth/me'),
+
+  login: async (username: string, password: string): Promise<AuthSessionResponse> => {
+    const res = await apiFetch<AuthSessionResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    setAuthToken(res.token);
+    return res;
+  },
+
+  logout: async (): Promise<void> => {
+    try {
+      await apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+    } finally {
+      setAuthToken(null);
+    }
+  },
+
+  changePassword: (currentPassword: string, newPassword: string) =>
+    apiFetch<{ ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+
+  // Admin User Management
+  adminListUsers: () => apiFetch<UserAccount[]>('/api/admin/users'),
+
+  adminCreateUser: (payload: {
+    username: string;
+    displayName: string;
+    department?: string;
+    role: UserRole;
+    password: string;
+  }) =>
+    apiFetch<UserAccount>('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminUpdateUser: (
+    id: string,
+    patch: {
+      displayName?: string;
+      department?: string;
+      role?: UserRole;
+      isActive?: boolean;
+      newPassword?: string;
+    }
+  ) =>
+    apiFetch<UserAccount>(`/api/admin/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  adminDeleteUser: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // Settings
   getSettings: () => apiFetch<AppSettings>('/api/settings'),
 
   updateSettings: (patch: Record<string, unknown>) =>
@@ -118,6 +209,7 @@ export const api = {
       }
     ),
 
+  // Glossary Categories & Terms
   listCategories: () => apiFetch<GlossaryCategory[]>('/api/glossary/categories'),
 
   createCategory: (payload: {
@@ -210,6 +302,44 @@ export const api = {
     });
   },
 
+  // Glossary Contributions
+  submitContribution: (payload: {
+    categoryId: string;
+    language: ForeignLanguageCode;
+    sourceTerm: string;
+    vietnameseTerm: string;
+    abbreviation?: string;
+    notes?: string;
+    submittedByName?: string;
+  }) =>
+    apiFetch<GlossaryContribution>('/api/glossary/contributions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listContributions: (status?: ContributionStatus) => {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return apiFetch<GlossaryContribution[]>(`/api/glossary/contributions${qs}`);
+  },
+
+  approveContribution: (id: string, reviewNote?: string) =>
+    apiFetch<{ contribution: GlossaryContribution; term: GlossaryTerm }>(
+      `/api/glossary/contributions/${encodeURIComponent(id)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reviewNote }),
+      }
+    ),
+
+  rejectContribution: (id: string, reviewNote?: string) =>
+    apiFetch<GlossaryContribution>(
+      `/api/glossary/contributions/${encodeURIComponent(id)}/reject`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reviewNote }),
+      }
+    ),
+
   glossaryTemplateUrl: () => `${resolveApiBase()}/api/glossary/template`,
 
   glossaryExportUrl: (categoryId?: string, language?: ForeignLanguageCode) => {
@@ -220,6 +350,7 @@ export const api = {
     return `${resolveApiBase()}/api/glossary/export${q ? `?${q}` : ''}`;
   },
 
+  // Sessions & Exports
   listSessions: () => apiFetch<ConferenceSession[]>('/api/sessions'),
 
   getSession: (id: string) =>

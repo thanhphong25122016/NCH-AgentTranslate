@@ -5,6 +5,9 @@ import {
   BookOpen,
   Download,
   History,
+  KeyRound,
+  LogIn,
+  LogOut,
   Maximize2,
   MessageSquare,
   Mic,
@@ -15,6 +18,7 @@ import {
   Search,
   Send,
   Settings,
+  Shield,
   Sparkles,
   Square,
   Volume2,
@@ -34,9 +38,12 @@ import {
   type LanguageCode,
   type MatchedGlossaryTerm,
   type TranscriptSegment,
+  type UserAccount,
   type WsServerMessage,
 } from '@nch/shared';
+import { AdminView } from './components/AdminView';
 import { AudienceRoomView } from './components/AudienceRoomView';
+import { AuthModal } from './components/AuthModal';
 import { GlossaryView } from './components/GlossaryView';
 import { HistoryView } from './components/HistoryView';
 import { LedProjectionOverlay } from './components/LedProjectionOverlay';
@@ -55,7 +62,7 @@ import {
 import { StreamingAudioPlayer } from './lib/audioPlayer';
 import { renderHighlightedMedicalText } from './lib/highlight';
 
-type MainTab = 'cabin' | 'twoway' | 'glossary' | 'history' | 'settings';
+type MainTab = 'cabin' | 'twoway' | 'glossary' | 'history' | 'admin' | 'settings';
 
 const SAMPLE_MEDICAL_SENTENCES: Record<LanguageCode, string> = {
   en: 'We are now evaluating a 3-month-old infant diagnosed with Tetralogy of Fallot, presenting with severe cyanotic episodes and requiring ECMO support in the Pediatric Intensive Care Unit.',
@@ -86,11 +93,15 @@ export const App: React.FC = () => {
 };
 
 const InterpreterWorkspace: React.FC = () => {
-
   const [tab, setTab] = useState<MainTab>('cabin');
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [categories, setCategories] = useState<GlossaryCategory[]>([]);
   const [serverOnline, setServerOnline] = useState(true);
+
+  // Auth & RBAC state
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [defaultAdminActive, setDefaultAdminActive] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'change_password' | null>(null);
 
   // Language & Audio controls
   const [sourceLang, setSourceLang] = useState<LanguageCode>('en');
@@ -140,14 +151,27 @@ const InterpreterWorkspace: React.FC = () => {
 
   const loadInitialData = async () => {
     try {
-      const [s, cats] = await Promise.all([api.getSettings(), api.listCategories()]);
+      const [s, cats, auth] = await Promise.all([
+        api.getSettings(),
+        api.listCategories(),
+        api.authMe(),
+      ]);
       setSettings(s);
       setEnableTts(s.enableTts);
       setCategories(cats);
+      setCurrentUser(auth.user);
+      setDefaultAdminActive(auth.defaultAdminActive);
       setServerOnline(true);
     } catch {
       setServerOnline(false);
     }
+  };
+
+  const handleLogout = async () => {
+    await api.logout();
+    setCurrentUser(null);
+    if (tab === 'admin') setTab('cabin');
+    setNotice({ level: 'info', text: 'Đã đăng xuất khỏi tài khoản.' });
   };
 
   useEffect(() => {
@@ -556,6 +580,16 @@ const InterpreterWorkspace: React.FC = () => {
           >
             <History size={15} /> Lịch sử & Biên bản
           </button>
+          {currentUser?.role === 'admin' && (
+            <button
+              id="nav-admin"
+              type="button"
+              className={`nav-tab ${tab === 'admin' ? 'nav-tab--active' : ''}`}
+              onClick={() => setTab('admin')}
+            >
+              <Shield size={15} /> Quản trị
+            </button>
+          )}
         </nav>
 
         <div className="topbar-right">
@@ -582,6 +616,55 @@ const InterpreterWorkspace: React.FC = () => {
               : 'Mất kết nối server'}
           </span>
 
+          {currentUser ? (
+            <div className="user-pill">
+              <strong style={{ fontSize: 12.5 }}>{currentUser.displayName}</strong>
+              <span
+                className={`role-badge ${
+                  currentUser.role === 'admin'
+                    ? 'role-badge--admin'
+                    : currentUser.role === 'editor'
+                      ? 'role-badge--editor'
+                      : 'role-badge--viewer'
+                }`}
+              >
+                {currentUser.role === 'admin'
+                  ? 'Quản trị'
+                  : currentUser.role === 'editor'
+                    ? 'Biên tập viên'
+                    : 'Thành viên'}
+              </span>
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 26, height: 26 }}
+                title="Đổi mật khẩu"
+                onClick={() => setAuthModalMode('change_password')}
+              >
+                <KeyRound size={13} />
+              </button>
+              <button
+                id="btn-logout"
+                type="button"
+                className="icon-btn"
+                style={{ width: 26, height: 26 }}
+                title="Đăng xuất"
+                onClick={() => void handleLogout()}
+              >
+                <LogOut size={13} />
+              </button>
+            </div>
+          ) : (
+            <button
+              id="btn-open-login"
+              type="button"
+              className="btn btn--sm"
+              onClick={() => setAuthModalMode('login')}
+            >
+              <LogIn size={14} /> Đăng nhập
+            </button>
+          )}
+
           <button
             id="nav-settings"
             type="button"
@@ -595,6 +678,21 @@ const InterpreterWorkspace: React.FC = () => {
       </header>
 
       <main className="main-container">
+        {currentUser?.mustChangePassword && (
+          <div className="notice-banner notice-banner--warning">
+            <span>
+              <strong>Bảo mật tài khoản Quản trị:</strong> Bạn đang dùng mật khẩu khởi tạo mặc định. Vui lòng đổi mật khẩu riêng để bảo vệ hệ thống.
+            </span>
+            <button
+              type="button"
+              className="btn btn--primary btn--sm"
+              onClick={() => setAuthModalMode('change_password')}
+            >
+              <KeyRound size={14} /> Đổi mật khẩu ngay
+            </button>
+          </div>
+        )}
+
         {notice && (
           <div
             className={`notice-banner ${
@@ -1042,13 +1140,30 @@ const InterpreterWorkspace: React.FC = () => {
         )}
 
         {tab === 'glossary' && (
-          <GlossaryView categories={categories} onChanged={() => void loadInitialData()} />
+          <GlossaryView
+            categories={categories}
+            currentUser={currentUser}
+            onOpenLogin={() => setAuthModalMode('login')}
+            onChanged={() => void loadInitialData()}
+          />
         )}
 
         {tab === 'history' && <HistoryView settings={settings} />}
 
+        {tab === 'admin' && currentUser?.role === 'admin' && (
+          <AdminView
+            currentUser={currentUser}
+            onGlossaryChanged={() => void loadInitialData()}
+          />
+        )}
+
         {tab === 'settings' && settings && (
-          <SettingsView settings={settings} onUpdated={setSettings} />
+          <SettingsView
+            settings={settings}
+            currentUser={currentUser}
+            onOpenLogin={() => setAuthModalMode('login')}
+            onUpdated={setSettings}
+          />
         )}
       </main>
 
@@ -1070,6 +1185,33 @@ const InterpreterWorkspace: React.FC = () => {
           roomCode={roomCode}
           viewerCount={viewerCount}
           onClose={() => setShowQrModal(false)}
+        />
+      )}
+
+      {authModalMode && (
+        <AuthModal
+          mode={authModalMode}
+          defaultAdminActive={defaultAdminActive}
+          onSuccessLogin={(user) => {
+            setCurrentUser(user);
+            setNotice({
+              level: 'info',
+              text: `Xin chào ${user.displayName}! Bạn đã đăng nhập với quyền ${
+                user.role === 'admin'
+                  ? 'Quản trị viên'
+                  : user.role === 'editor'
+                    ? 'Biên tập viên Từ điển'
+                    : 'Thành viên'
+              }.`,
+            });
+            if (user.role === 'admin') setTab('admin');
+          }}
+          onSuccessPasswordChange={() => {
+            setCurrentUser((prev) => (prev ? { ...prev, mustChangePassword: false } : null));
+            setDefaultAdminActive(false);
+            setNotice({ level: 'info', text: 'Đã cập nhật mật khẩu tài khoản thành công.' });
+          }}
+          onClose={() => setAuthModalMode(null)}
         />
       )}
     </div>

@@ -33,3 +33,28 @@ export function maskSecret(secret: string): string {
   }
   return `${trimmed.slice(0, 5)}••••••${trimmed.slice(-4)}`;
 }
+
+/**
+ * Hashes a user password with scrypt + random 16-byte salt (Node built-in crypto, zero external deps).
+ */
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+/**
+ * Constant-time password verification against a stored scrypt hash.
+ */
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, keyHex] = parts;
+  const expected = Buffer.from(keyHex, 'hex');
+  const actual = crypto.scryptSync(password, salt, expected.length);
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+export function generateSessionToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}

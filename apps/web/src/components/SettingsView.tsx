@@ -15,6 +15,7 @@ import {
   type AppSettings,
   type EngineMode,
   type SttProviderId,
+  type UserAccount,
 } from '@nch/shared';
 import {
   api,
@@ -26,12 +27,20 @@ import {
 
 interface SettingsViewProps {
   settings: AppSettings;
+  currentUser: UserAccount | null;
+  onOpenLogin: () => void;
   onUpdated: (next: AppSettings) => void;
 }
 
 const PROVIDER_ORDER: AIProviderId[] = ['gemini', 'openai', 'claude', 'grok', 'custom'];
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onUpdated }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  settings,
+  currentUser,
+  onOpenLogin,
+  onUpdated,
+}) => {
+  const isAdmin = currentUser?.role === 'admin';
   const [serverUrl, setServerUrl] = useState(getStoredServerUrl());
   const [engineMode, setEngineMode] = useState<EngineMode>(settings.engineMode);
   const [liveProvider, setLiveProvider] = useState<'gemini' | 'openai'>(settings.liveProvider);
@@ -51,11 +60,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onUpdated 
   const [saveModeByProvider, setSaveModeByProvider] = useState<
     Record<AIProviderId, 'server' | 'local'>
   >({
-    gemini: 'server',
-    openai: 'server',
-    claude: 'server',
-    grok: 'server',
-    custom: 'server',
+    gemini: isAdmin ? 'server' : 'local',
+    openai: isAdmin ? 'server' : 'local',
+    claude: isAdmin ? 'server' : 'local',
+    grok: isAdmin ? 'server' : 'local',
+    custom: isAdmin ? 'server' : 'local',
   });
   const [modelDrafts, setModelDrafts] = useState<Record<AIProviderId, string>>(() => ({
     gemini: settings.providers.gemini.model,
@@ -321,6 +330,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onUpdated 
               Lưu ý: Do quy định của các hãng AI, ứng dụng kết nối qua <strong>API Key</strong> thay vì đăng nhập tài khoản web cá nhân. Key lưu trên máy chủ được mã hóa <strong>AES-256-GCM</strong> và không bao giờ lộ ra trình duyệt.
             </p>
           </div>
+          {!isAdmin && (
+            <button type="button" className="btn btn--sm" onClick={onOpenLogin}>
+              <ShieldCheck size={14} /> Đăng nhập Quản trị để sửa Key máy chủ
+            </button>
+          )}
         </div>
 
         <div className="provider-grid">

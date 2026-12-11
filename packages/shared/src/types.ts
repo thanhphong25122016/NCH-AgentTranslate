@@ -153,6 +153,32 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
   },
 };
 
+export type UserRole = 'admin' | 'editor' | 'viewer';
+
+export interface UserAccount {
+  id: string;
+  username: string;
+  displayName: string;
+  department?: string;
+  role: UserRole;
+  isActive: boolean;
+  mustChangePassword: boolean;
+  createdAt: string;
+  lastLoginAt?: string;
+}
+
+export interface AuthSessionResponse {
+  token: string;
+  user: UserAccount;
+  expiresAt: string;
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  user: UserAccount | null;
+  defaultAdminActive: boolean;
+}
+
 export interface GlossaryCategory {
   id: string;
   name: string;
@@ -171,8 +197,30 @@ export interface GlossaryTerm {
   vietnameseTerm: string;
   abbreviation?: string;
   notes?: string;
+  contributedById?: string;
+  contributedByName?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type ContributionStatus = 'pending' | 'approved' | 'rejected';
+
+export interface GlossaryContribution {
+  id: string;
+  categoryId: string;
+  categoryName?: string;
+  language: ForeignLanguageCode;
+  sourceTerm: string;
+  vietnameseTerm: string;
+  abbreviation?: string;
+  notes?: string;
+  submittedByUserId?: string;
+  submittedByName: string;
+  status: ContributionStatus;
+  reviewedByName?: string;
+  reviewNote?: string;
+  createdAt: string;
+  reviewedAt?: string;
 }
 
 export interface MatchedGlossaryTerm {

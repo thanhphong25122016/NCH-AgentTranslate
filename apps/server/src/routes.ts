@@ -1,11 +1,14 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   AI_PROVIDER_CATALOG,
   LANGUAGES,
   matchGlossaryTerms,
   type AIProviderId,
+  type ContributionStatus,
   type ForeignLanguageCode,
   type LanguageCode,
+  type UserAccount,
+  type UserRole,
 } from '@nch/shared';
 import {
   summarizeConferenceSession,
@@ -23,6 +26,43 @@ import {
 } from './exporters.js';
 import type { LiveRoomManager } from './rooms.js';
 
+function extractBearerToken(req: FastifyRequest): string {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.toLowerCase().startsWith('bearer ')) return '';
+  return auth.slice(7).trim();
+}
+
+function getAuthenticatedUser(req: FastifyRequest, db: TranslateDatabase): UserAccount | null {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  return db.getUserByToken(token);
+}
+
+function requireRole(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  db: TranslateDatabase,
+  allowedRoles: UserRole[]
+): UserAccount | null {
+  const user = getAuthenticatedUser(req, db);
+  if (!user) {
+    void reply.code(401).send({
+      error: 'Vui lòng đăng nhập tài khoản Quản trị viên hoặc Biên tập viên để thực hiện thao tác này.',
+    });
+    return null;
+  }
+  if (!allowedRoles.includes(user.role)) {
+    const requiredText = allowedRoles.includes('editor')
+      ? 'Quản trị viên hoặc Biên tập viên Từ điển'
+      : 'Quản trị viên hệ thống';
+    void reply.code(403).send({
+      error: `Tài khoản của bạn chưa được cấp quyền (${requiredText}). Hãy liên hệ Quản trị viên để cấp quyền.`,
+    });
+    return null;
+  }
+  return user;
+}
+
 export function registerApiRoutes(
   app: FastifyInstance,
   db: TranslateDatabase,
@@ -32,7 +72,7 @@ export function registerApiRoutes(
   app.get('/api/health', async () => ({
     status: 'ok',
     service: 'NCH-AgentTranslate',
-    version: '1.0.0',
+    version: '1.1.0',
     timestamp: new Date().toISOString(),
     activeRooms: roomManager.listActiveRooms().length,
   }));
@@ -42,12 +82,148 @@ export function registerApiRoutes(
     providers: AI_PROVIDER_CATALOG,
   }));
 
+  // ===================== AUTHENTICATION =====================
+
+  app.get('/api/auth/me', async (req) => {
+    const user = getAuthenticatedUser(req, db);
+    return {
+      authenticated: Boolean(user),
+      user,
+      defaultAdminActive: db.hasDefaultAdminPendingPasswordChange(),
+    };
+  });
+
+  app.post('/api/auth/login', async (req, reply) => {
+    const body = (req.body ?? {}) as { username?: string; password?: string };
+    if (!body.username?.trim() || !body.password) {
+      return reply.code(400).send({ error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.' });
+    }
+    const session = db.authenticateUser(body.username, body.password);
+    if (!session) {
+      return reply
+        .code(401)
+        .send({ error: 'Tên đăng nhập, mật khẩu không đúng hoặc tài khoản đã bị khóa.' });
+    }
+    return session;
+  });
+
+  app.post('/api/auth/logout', async (req) => {
+    const token = extractBearerToken(req);
+    if (token) db.revokeSessionToken(token);
+    return { ok: true };
+  });
+
+  app.post('/api/auth/change-password', async (req, reply) => {
+    const user = requireRole(req, reply, db, ['admin', 'editor', 'viewer']);
+    if (!user) return;
+    const body = (req.body ?? {}) as { currentPassword?: string; newPassword?: string };
+    if (!body.currentPassword || !body.newPassword) {
+      return reply.code(400).send({ error: 'Vui lòng nhập mật khẩu hiện tại và mật khẩu mới.' });
+    }
+    const res = db.changeUserPassword(user.id, body.currentPassword, body.newPassword);
+    if (!res.ok) return reply.code(400).send({ error: res.error });
+    return { ok: true };
+  });
+
+  // ===================== ADMIN USER & ROLE MANAGEMENT =====================
+
+  app.get('/api/admin/users', async (req, reply) => {
+    const admin = requireRole(req, reply, db, ['admin']);
+    if (!admin) return;
+    return db.listUsers();
+  });
+
+  app.post('/api/admin/users', async (req, reply) => {
+    const admin = requireRole(req, reply, db, ['admin']);
+    if (!admin) return;
+    const body = (req.body ?? {}) as {
+      username?: string;
+      displayName?: string;
+      department?: string;
+      role?: UserRole;
+      password?: string;
+    };
+    if (!body.username?.trim() || !body.password) {
+      return reply.code(400).send({ error: 'Vui lòng nhập tên đăng nhập và mật khẩu khởi tạo.' });
+    }
+    const role: UserRole =
+      body.role && ['admin', 'editor', 'viewer'].includes(body.role) ? body.role : 'editor';
+
+    try {
+      return db.createUser({
+        username: body.username,
+        displayName: body.displayName || body.username,
+        department: body.department,
+        role,
+        password: body.password,
+      });
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : 'Không tạo được tài khoản.' });
+    }
+  });
+
+  app.patch('/api/admin/users/:id', async (req, reply) => {
+    const admin = requireRole(req, reply, db, ['admin']);
+    if (!admin) return;
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as {
+      displayName?: string;
+      department?: string;
+      role?: UserRole;
+      isActive?: boolean;
+      newPassword?: string;
+    };
+
+    if (body.role && !['admin', 'editor', 'viewer'].includes(body.role)) {
+      return reply.code(400).send({ error: 'Vai trò không hợp lệ.' });
+    }
+
+    try {
+      const updated = db.updateUser(id, body);
+      if (!updated) return reply.code(404).send({ error: 'Không tìm thấy tài khoản.' });
+      return updated;
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : 'Không cập nhật được tài khoản.' });
+    }
+  });
+
+  app.delete('/api/admin/users/:id', async (req, reply) => {
+    const admin = requireRole(req, reply, db, ['admin']);
+    if (!admin) return;
+    const { id } = req.params as { id: string };
+    if (id === admin.id) {
+      return reply.code(400).send({ error: 'Không thể tự xóa tài khoản đang đăng nhập.' });
+    }
+    try {
+      const ok = db.deleteUser(id);
+      if (!ok) return reply.code(404).send({ error: 'Không tìm thấy tài khoản.' });
+      return { ok: true };
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : 'Không xóa được tài khoản.' });
+    }
+  });
+
   // ===================== SETTINGS & AI PROVIDERS =====================
 
   app.get('/api/settings', async () => db.getPublicSettings());
 
-  app.put('/api/settings', async (req) => {
+  app.put('/api/settings', async (req, reply) => {
     const body = (req.body ?? {}) as Parameters<TranslateDatabase['updateSettings']>[0];
+    const modifiesServerApiKey = Boolean(
+      body.providerUpdates &&
+        Object.values(body.providerUpdates).some((u) => u && 'apiKey' in u)
+    );
+
+    if (modifiesServerApiKey) {
+      const admin = requireRole(req, reply, db, ['admin']);
+      if (!admin) return;
+    }
     return db.updateSettings(body);
   });
 
@@ -84,7 +260,6 @@ export function registerApiRoutes(
     });
   });
 
-  // One-off HTTP text translation (helpful for quick testing & mobile fallback)
   app.post('/api/translate/text', async (req, reply) => {
     const body = (req.body ?? {}) as {
       text: string;
@@ -142,11 +317,13 @@ export function registerApiRoutes(
     };
   });
 
-  // ===================== GLOSSARY CATEGORIES =====================
+  // ===================== GLOSSARY CATEGORIES (READ: PUBLIC · WRITE: ADMIN/EDITOR) =====================
 
   app.get('/api/glossary/categories', async () => db.listCategories());
 
   app.post('/api/glossary/categories', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
     const body = (req.body ?? {}) as {
       name: string;
       description?: string;
@@ -160,6 +337,8 @@ export function registerApiRoutes(
   });
 
   app.patch('/api/glossary/categories/:id', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as {
       name?: string;
@@ -173,13 +352,15 @@ export function registerApiRoutes(
   });
 
   app.delete('/api/glossary/categories/:id', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const ok = db.deleteCategory(id);
     if (!ok) return reply.code(404).send({ error: 'Không tìm thấy bộ từ điển.' });
     return { ok: true };
   });
 
-  // ===================== GLOSSARY TERMS & EXCEL IMPORT/EXPORT =====================
+  // ===================== GLOSSARY TERMS & EXCEL (READ: PUBLIC · WRITE: ADMIN/EDITOR) =====================
 
   app.get('/api/glossary/terms', async (req) => {
     const q = (req.query ?? {}) as {
@@ -197,6 +378,8 @@ export function registerApiRoutes(
   });
 
   app.post('/api/glossary/terms', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
     const body = (req.body ?? {}) as {
       categoryId: string;
       language: ForeignLanguageCode;
@@ -210,10 +393,16 @@ export function registerApiRoutes(
         .code(400)
         .send({ error: 'Vui lòng điền đủ Chuyên khoa, Ngôn ngữ, Thuật ngữ gốc và Nghĩa Tiếng Việt.' });
     }
-    return db.createTerm(body);
+    return db.createTerm({
+      ...body,
+      contributedById: actor.id,
+      contributedByName: actor.displayName,
+    });
   });
 
   app.patch('/api/glossary/terms/:id', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as {
       categoryId?: string;
@@ -229,6 +418,8 @@ export function registerApiRoutes(
   });
 
   app.delete('/api/glossary/terms/:id', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
     const { id } = req.params as { id: string };
     const ok = db.deleteTerm(id);
     if (!ok) return reply.code(404).send({ error: 'Không tìm thấy thuật ngữ.' });
@@ -261,6 +452,9 @@ export function registerApiRoutes(
   });
 
   app.post('/api/glossary/import', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
+
     const q = (req.query ?? {}) as {
       categoryId?: string;
       defaultLanguage?: ForeignLanguageCode;
@@ -285,8 +479,73 @@ export function registerApiRoutes(
       });
     }
 
-    const stats = db.bulkUpsertTerms(targetCategoryId, parsed);
+    const stats = db.bulkUpsertTerms(targetCategoryId, parsed, {
+      id: actor.id,
+      displayName: actor.displayName,
+    });
     return { ok: true, totalParsed: parsed.length, ...stats };
+  });
+
+  // ===================== GLOSSARY CONTRIBUTIONS (SUBMIT: ANYONE · REVIEW: ADMIN/EDITOR) =====================
+
+  app.post('/api/glossary/contributions', async (req, reply) => {
+    const user = getAuthenticatedUser(req, db);
+    const body = (req.body ?? {}) as {
+      categoryId?: string;
+      language?: ForeignLanguageCode;
+      sourceTerm?: string;
+      vietnameseTerm?: string;
+      abbreviation?: string;
+      notes?: string;
+      submittedByName?: string;
+    };
+
+    if (!body.categoryId || !body.language || !body.sourceTerm?.trim() || !body.vietnameseTerm?.trim()) {
+      return reply
+        .code(400)
+        .send({ error: 'Vui lòng điền đủ Chuyên khoa, Ngôn ngữ, Thuật ngữ gốc và Bản dịch Tiếng Việt.' });
+    }
+
+    const submitterName =
+      user?.displayName || body.submittedByName?.trim() || 'Thành viên đề xuất';
+
+    return db.createContribution({
+      categoryId: body.categoryId,
+      language: body.language,
+      sourceTerm: body.sourceTerm,
+      vietnameseTerm: body.vietnameseTerm,
+      abbreviation: body.abbreviation,
+      notes: body.notes,
+      submittedByUserId: user?.id,
+      submittedByName: submitterName,
+    });
+  });
+
+  app.get('/api/glossary/contributions', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
+    const q = (req.query ?? {}) as { status?: ContributionStatus };
+    return db.listContributions(q.status);
+  });
+
+  app.post('/api/glossary/contributions/:id/approve', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { reviewNote?: string };
+    const result = db.approveContribution(id, actor, body.reviewNote);
+    if (!result) return reply.code(404).send({ error: 'Không tìm thấy đề xuất thuật ngữ.' });
+    return result;
+  });
+
+  app.post('/api/glossary/contributions/:id/reject', async (req, reply) => {
+    const actor = requireRole(req, reply, db, ['admin', 'editor']);
+    if (!actor) return;
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { reviewNote?: string };
+    const updated = db.rejectContribution(id, actor, body.reviewNote);
+    if (!updated) return reply.code(404).send({ error: 'Không tìm thấy đề xuất thuật ngữ.' });
+    return updated;
   });
 
   // ===================== SESSIONS, HISTORY, SUMMARY & EXPORTS =====================
@@ -355,9 +614,8 @@ export function registerApiRoutes(
     const found = db.getSession(id);
     if (!found) return reply.code(404).send({ error: 'Không tìm thấy phiên hội thảo.' });
 
-    const safeTitle = found.session.title
-      .replace(/[^\p{L}\p{N}_-]+/gu, '_')
-      .slice(0, 48) || 'BienBan_HoiThao';
+    const safeTitle =
+      found.session.title.replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 48) || 'BienBan_HoiThao';
 
     if (format === 'docx') {
       const buffer = await buildDocxExport(found.session, found.segments);

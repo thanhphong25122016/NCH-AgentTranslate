@@ -66,9 +66,22 @@ powershell -ExecutionPolicy Bypass -File deploy\install-windows.ps1
 
 ---
 
+## Tài khoản Quản trị & Cấp quyền Biên tập viên Từ điển
+
+Hệ thống tích hợp sẵn phân quyền 3 cấp cho đơn vị / bệnh viện:
+1. **Quản trị viên (`admin`):**
+   - Tài khoản khởi tạo lần đầu: **`admin`** / mật khẩu mặc định **`Admin@NCH2026`** *(hoặc thiết lập trước qua biến môi trường `NCH_ADMIN_USERNAME` và `NCH_ADMIN_PASSWORD` trong `.env`)*. Hệ thống sẽ nhắc đổi mật khẩu ngay sau lần đăng nhập đầu tiên.
+   - Sau khi đăng nhập, mở tab **Quản trị** để tạo tài khoản cho bác sĩ/thư ký, **cấp hoặc thu hồi quyền Biên tập viên (`editor`)** chỉ bằng 1 cú chọn, khóa/mở khóa tài khoản, đặt lại mật khẩu, và cấu hình API Key tập trung trên máy chủ.
+2. **Biên tập viên Từ điển (`editor`):**
+   - Được phép trực tiếp thêm/sửa/xóa thuật ngữ Y khoa, tạo chuyên khoa mới, **Nhập file Excel/CSV**, và **Phê duyệt các đề xuất đóng góp** của đồng nghiệp. Mọi thuật ngữ bổ sung đều tự động ghi nhận tên người đóng góp.
+3. **Thành viên (`viewer` / khách mở trình duyệt):**
+   - Sử dụng ngay tính năng phiên dịch Cabin, Hội thoại 2 chiều, Chiếu LED, Quét QR, xuất biên bản, và gửi **Đề xuất đóng góp thuật ngữ mới** vào hàng đợi chờ Quản trị viên / Biên tập viên phê duyệt.
+
+---
+
 ## Hướng dẫn Nhập API Key lần đầu (1 phút)
 
-1. Mở ứng dụng → nhấn biểu tượng **Cài đặt (⚙)** góc trên bên phải.
+1. Mở ứng dụng → nhấn **Đăng nhập** bằng tài khoản Quản trị (`admin`) → nhấn biểu tượng **Cài đặt (⚙)** góc trên bên phải.
 2. Chọn mục **Google Gemini** (khuyên dùng, có **Free Tier miễn phí** để thử nghiệm ngay) → nhấn **Lấy Key** → dán khóa vào ô API Key → nhấn **Kiểm tra** → nhấn **Lưu tất cả cài đặt**.
 3. Bạn cũng có thể nhập thêm API Key của **OpenAI GPT**, **Anthropic Claude** hoặc **xAI Grok** rồi chuyển sang chế độ **Chuyên gia Y khoa** để so sánh chất lượng bản dịch.
 

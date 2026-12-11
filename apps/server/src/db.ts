@@ -6,17 +6,32 @@ import {
   SEED_GLOSSARY_TERMS,
   type AIProviderId,
   type AppSettings,
+  type AuthSessionResponse,
   type ConferenceSession,
+  type ContributionStatus,
   type ForeignLanguageCode,
   type GlossaryCategory,
+  type GlossaryContribution,
   type GlossaryTerm,
   type LanguageCode,
   type MatchedGlossaryTerm,
   type ProviderConfigStatus,
   type SessionMode,
   type TranscriptSegment,
+  type UserAccount,
+  type UserRole,
 } from '@nch/shared';
-import { decryptSecret, encryptSecret, maskSecret } from './crypto.js';
+import {
+  decryptSecret,
+  encryptSecret,
+  generateSessionToken,
+  hashPassword,
+  maskSecret,
+  verifyPassword,
+} from './crypto.js';
+
+export const DEFAULT_ADMIN_USERNAME = 'admin';
+export const DEFAULT_ADMIN_PASSWORD = 'Admin@NCH2026';
 
 interface StoredProviderSecret {
   encryptedKey?: string;
@@ -40,6 +55,19 @@ interface StoredSettingsDoc {
   saveHistoryLocally: boolean;
   allowClientKeyOverride: boolean;
   providers: Record<AIProviderId, StoredProviderSecret>;
+}
+
+interface DbUserRow {
+  id: string;
+  username: string;
+  display_name: string;
+  department: string | null;
+  role: UserRole;
+  password_hash: string;
+  is_active: number;
+  must_change_password: number;
+  created_at: string;
+  last_login_at: string | null;
 }
 
 function defaultSettingsDoc(): StoredSettingsDoc {
@@ -71,6 +99,20 @@ function defaultSettingsDoc(): StoredSettingsDoc {
   };
 }
 
+function mapUserRow(row: DbUserRow): UserAccount {
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    department: row.department ?? undefined,
+    role: row.role,
+    isActive: Boolean(row.is_active),
+    mustChangePassword: Boolean(row.must_change_password),
+    createdAt: row.created_at,
+    lastLoginAt: row.last_login_at ?? undefined,
+  };
+}
+
 export class TranslateDatabase {
   private readonly db: DatabaseSync;
   private readonly masterKey: Buffer;
@@ -86,10 +128,40 @@ export class TranslateDatabase {
     this.db.close();
   }
 
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
   private initSchema(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        display_name TEXT NOT NULL,
+        department TEXT,
+        role TEXT NOT NULL DEFAULT 'viewer',
+        password_hash TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        must_change_password INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        last_login_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
 
       CREATE TABLE IF NOT EXISTS glossary_categories (
         id TEXT PRIMARY KEY,
@@ -108,6 +180,8 @@ export class TranslateDatabase {
         vietnamese_term TEXT NOT NULL,
         abbreviation TEXT,
         notes TEXT,
+        contributed_by_id TEXT,
+        contributed_by_name TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         FOREIGN KEY (category_id) REFERENCES glossary_categories(id) ON DELETE CASCADE
@@ -115,6 +189,27 @@ export class TranslateDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_glossary_terms_lang ON glossary_terms(language);
       CREATE INDEX IF NOT EXISTS idx_glossary_terms_cat ON glossary_terms(category_id);
+
+      CREATE TABLE IF NOT EXISTS glossary_contributions (
+        id TEXT PRIMARY KEY,
+        category_id TEXT NOT NULL,
+        language TEXT NOT NULL,
+        source_term TEXT NOT NULL,
+        vietnamese_term TEXT NOT NULL,
+        abbreviation TEXT,
+        notes TEXT,
+        submitted_by_user_id TEXT,
+        submitted_by_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        reviewed_by_user_id TEXT,
+        reviewed_by_name TEXT,
+        review_note TEXT,
+        created_at TEXT NOT NULL,
+        reviewed_at TEXT,
+        FOREIGN KEY (category_id) REFERENCES glossary_categories(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_contributions_status ON glossary_contributions(status, created_at);
 
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
@@ -156,10 +251,39 @@ export class TranslateDatabase {
         updated_at TEXT NOT NULL
       );
     `);
+
+    // Safe forward migration for existing databases created prior to RBAC update
+    this.ensureColumn('glossary_terms', 'contributed_by_id', 'TEXT');
+    this.ensureColumn('glossary_terms', 'contributed_by_name', 'TEXT');
   }
 
   private seedDefaults(): void {
     const now = new Date().toISOString();
+
+    // Seed initial Admin account on fresh install
+    const userCount = this.db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number };
+    if (userCount.c === 0) {
+      const adminUsername = (process.env.NCH_ADMIN_USERNAME || DEFAULT_ADMIN_USERNAME).trim();
+      const envPass = process.env.NCH_ADMIN_PASSWORD?.trim();
+      const initialPassword = envPass || DEFAULT_ADMIN_PASSWORD;
+      const mustChange = envPass ? 0 : 1;
+
+      this.db
+        .prepare(
+          `INSERT INTO users
+           (id, username, display_name, department, role, password_hash, is_active, must_change_password, created_at)
+           VALUES (?, ?, ?, ?, 'admin', ?, 1, ?, ?)`
+        )
+        .run(
+          crypto.randomUUID(),
+          adminUsername,
+          'Quản trị viên Hệ thống',
+          'Ban Quản trị NCH',
+          hashPassword(initialPassword),
+          mustChange,
+          now
+        );
+    }
 
     const catCount = this.db.prepare('SELECT COUNT(*) as c FROM glossary_categories').get() as {
       c: number;
@@ -175,8 +299,8 @@ export class TranslateDatabase {
 
       const insertTerm = this.db.prepare(
         `INSERT INTO glossary_terms
-         (id, category_id, language, source_term, vietnamese_term, abbreviation, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, category_id, language, source_term, vietnamese_term, abbreviation, notes, contributed_by_name, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const term of SEED_GLOSSARY_TERMS) {
         insertTerm.run(
@@ -187,6 +311,7 @@ export class TranslateDatabase {
           term.vietnameseTerm,
           term.abbreviation ?? null,
           term.notes ?? null,
+          'Bộ mẫu Nhi khoa NCH',
           now,
           now
         );
@@ -199,7 +324,6 @@ export class TranslateDatabase {
 
     if (!settingsRow) {
       const doc = defaultSettingsDoc();
-      // Pick up optional env keys for first-run convenience
       const envKeys: Partial<Record<AIProviderId, string | undefined>> = {
         gemini: process.env.GEMINI_API_KEY,
         openai: process.env.OPENAI_API_KEY,
@@ -214,6 +338,229 @@ export class TranslateDatabase {
       this.saveSettingsDoc(doc);
     }
   }
+
+  // ===================== AUTH & USER RBAC =====================
+
+  hasDefaultAdminPendingPasswordChange(): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT must_change_password FROM users
+         WHERE lower(username) = lower(?) AND role = 'admin' AND is_active = 1`
+      )
+      .get(process.env.NCH_ADMIN_USERNAME || DEFAULT_ADMIN_USERNAME) as
+      | { must_change_password: number }
+      | undefined;
+    return Boolean(row?.must_change_password);
+  }
+
+  authenticateUser(username: string, password: string): AuthSessionResponse | null {
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE lower(username) = lower(?)')
+      .get(username.trim()) as DbUserRow | undefined;
+
+    if (!row || !row.is_active) return null;
+    if (!verifyPassword(password, row.password_hash)) return null;
+
+    const now = new Date();
+    const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const token = generateSessionToken();
+
+    this.db
+      .prepare(
+        `INSERT INTO auth_sessions (token, user_id, created_at, expires_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(token, row.id, now.toISOString(), expires.toISOString());
+
+    this.db
+      .prepare('UPDATE users SET last_login_at = ? WHERE id = ?')
+      .run(now.toISOString(), row.id);
+
+    const updated = this.db.prepare('SELECT * FROM users WHERE id = ?').get(row.id) as DbUserRow;
+    return {
+      token,
+      user: mapUserRow(updated),
+      expiresAt: expires.toISOString(),
+    };
+  }
+
+  getUserByToken(token: string): UserAccount | null {
+    if (!token.trim()) return null;
+    const row = this.db
+      .prepare(
+        `SELECT u.*, s.expires_at
+         FROM auth_sessions s
+         INNER JOIN users u ON u.id = s.user_id
+         WHERE s.token = ?`
+      )
+      .get(token.trim()) as (DbUserRow & { expires_at: string }) | undefined;
+
+    if (!row) return null;
+    if (!row.is_active || new Date(row.expires_at).getTime() <= Date.now()) {
+      this.db.prepare('DELETE FROM auth_sessions WHERE token = ?').run(token.trim());
+      return null;
+    }
+    return mapUserRow(row);
+  }
+
+  revokeSessionToken(token: string): void {
+    this.db.prepare('DELETE FROM auth_sessions WHERE token = ?').run(token.trim());
+  }
+
+  revokeUserSessions(userId: string): void {
+    this.db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(userId);
+  }
+
+  changeUserPassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string
+  ): { ok: boolean; error?: string } {
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
+      | DbUserRow
+      | undefined;
+    if (!row) return { ok: false, error: 'Không tìm thấy tài khoản.' };
+    if (!verifyPassword(currentPassword, row.password_hash)) {
+      return { ok: false, error: 'Mật khẩu hiện tại không chính xác.' };
+    }
+    if (newPassword.trim().length < 6) {
+      return { ok: false, error: 'Mật khẩu mới cần tối thiểu 6 ký tự.' };
+    }
+    this.db
+      .prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?')
+      .run(hashPassword(newPassword.trim()), userId);
+    return { ok: true };
+  }
+
+  listUsers(): UserAccount[] {
+    const rows = this.db
+      .prepare('SELECT * FROM users ORDER BY created_at ASC')
+      .all() as unknown as DbUserRow[];
+    return rows.map(mapUserRow);
+  }
+
+  private countActiveAdmins(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND is_active = 1")
+      .get() as { c: number };
+    return Number(row.c);
+  }
+
+  createUser(input: {
+    username: string;
+    displayName: string;
+    department?: string;
+    role: UserRole;
+    password: string;
+  }): UserAccount {
+    const username = input.username.trim().toLowerCase();
+    if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
+      throw new Error('Tên đăng nhập chỉ gồm chữ thường, số, dấu chấm/gạch ngang (3–32 ký tự).');
+    }
+    if (input.password.trim().length < 6) {
+      throw new Error('Mật khẩu cần tối thiểu 6 ký tự.');
+    }
+
+    const exists = this.db
+      .prepare('SELECT id FROM users WHERE lower(username) = lower(?)')
+      .get(username);
+    if (exists) {
+      throw new Error(`Tên đăng nhập "${username}" đã tồn tại.`);
+    }
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO users
+         (id, username, display_name, department, role, password_hash, is_active, must_change_password, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?)`
+      )
+      .run(
+        id,
+        username,
+        input.displayName.trim() || username,
+        input.department?.trim() || null,
+        input.role,
+        hashPassword(input.password.trim()),
+        now
+      );
+
+    const created = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as unknown as DbUserRow;
+    return mapUserRow(created);
+  }
+
+  updateUser(
+    id: string,
+    patch: {
+      displayName?: string;
+      department?: string;
+      role?: UserRole;
+      isActive?: boolean;
+      newPassword?: string;
+    }
+  ): UserAccount | null {
+    const existing = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+      | DbUserRow
+      | undefined;
+    if (!existing) return null;
+
+    const nextRole = patch.role ?? existing.role;
+    const nextActive = typeof patch.isActive === 'boolean' ? patch.isActive : Boolean(existing.is_active);
+
+    if (
+      existing.role === 'admin' &&
+      Boolean(existing.is_active) &&
+      (nextRole !== 'admin' || !nextActive) &&
+      this.countActiveAdmins() <= 1
+    ) {
+      throw new Error('Không thể hạ quyền hoặc khóa Quản trị viên duy nhất của hệ thống.');
+    }
+
+    const nextDisplayName = patch.displayName?.trim() || existing.display_name;
+    const nextDepartment =
+      patch.department !== undefined ? patch.department.trim() || null : existing.department;
+
+    let nextPasswordHash = existing.password_hash;
+    let shouldRevoke = !nextActive;
+
+    if (patch.newPassword?.trim()) {
+      if (patch.newPassword.trim().length < 6) {
+        throw new Error('Mật khẩu đặt lại cần tối thiểu 6 ký tự.');
+      }
+      nextPasswordHash = hashPassword(patch.newPassword.trim());
+      shouldRevoke = true;
+    }
+
+    this.db
+      .prepare(
+        `UPDATE users
+         SET display_name = ?, department = ?, role = ?, is_active = ?, password_hash = ?
+         WHERE id = ?`
+      )
+      .run(nextDisplayName, nextDepartment, nextRole, nextActive ? 1 : 0, nextPasswordHash, id);
+
+    if (shouldRevoke) {
+      this.revokeUserSessions(id);
+    }
+
+    const updated = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as unknown as DbUserRow;
+    return mapUserRow(updated);
+  }
+
+  deleteUser(id: string): boolean {
+    const existing = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+      | DbUserRow
+      | undefined;
+    if (!existing) return false;
+    if (existing.role === 'admin' && Boolean(existing.is_active) && this.countActiveAdmins() <= 1) {
+      throw new Error('Không thể xóa Quản trị viên duy nhất của hệ thống.');
+    }
+    const res = this.db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // ===================== SETTINGS & SECRETS =====================
 
   private loadSettingsDoc(): StoredSettingsDoc {
     const row = this.db
@@ -538,14 +885,15 @@ export class TranslateDatabase {
     if (filters?.search?.trim()) {
       const like = `%${filters.search.trim()}%`;
       where.push(
-        '(t.source_term LIKE ? OR t.vietnamese_term LIKE ? OR COALESCE(t.abbreviation, \'\') LIKE ? OR COALESCE(t.notes, \'\') LIKE ?)'
+        "(t.source_term LIKE ? OR t.vietnamese_term LIKE ? OR COALESCE(t.abbreviation, '') LIKE ? OR COALESCE(t.notes, '') LIKE ? OR COALESCE(t.contributed_by_name, '') LIKE ?)"
       );
-      params.push(like, like, like, like);
+      params.push(like, like, like, like, like);
     }
 
     const sql = `
       SELECT t.id, t.category_id, t.language, t.source_term, t.vietnamese_term,
-             t.abbreviation, t.notes, t.created_at, t.updated_at
+             t.abbreviation, t.notes, t.contributed_by_id, t.contributed_by_name,
+             t.created_at, t.updated_at
       FROM glossary_terms t
       INNER JOIN glossary_categories c ON c.id = t.category_id
       ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
@@ -560,6 +908,8 @@ export class TranslateDatabase {
       vietnamese_term: string;
       abbreviation: string | null;
       notes: string | null;
+      contributed_by_id: string | null;
+      contributed_by_name: string | null;
       created_at: string;
       updated_at: string;
     }>;
@@ -572,6 +922,8 @@ export class TranslateDatabase {
       vietnameseTerm: r.vietnamese_term,
       abbreviation: r.abbreviation ?? undefined,
       notes: r.notes ?? undefined,
+      contributedById: r.contributed_by_id ?? undefined,
+      contributedByName: r.contributed_by_name ?? undefined,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     }));
@@ -584,14 +936,16 @@ export class TranslateDatabase {
     vietnameseTerm: string;
     abbreviation?: string;
     notes?: string;
+    contributedById?: string;
+    contributedByName?: string;
   }): GlossaryTerm {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     this.db
       .prepare(
         `INSERT INTO glossary_terms
-         (id, category_id, language, source_term, vietnamese_term, abbreviation, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, category_id, language, source_term, vietnamese_term, abbreviation, notes, contributed_by_id, contributed_by_name, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -601,6 +955,8 @@ export class TranslateDatabase {
         input.vietnameseTerm.trim(),
         input.abbreviation?.trim() || null,
         input.notes?.trim() || null,
+        input.contributedById ?? null,
+        input.contributedByName?.trim() || null,
         now,
         now
       );
@@ -613,6 +969,8 @@ export class TranslateDatabase {
       vietnameseTerm: input.vietnameseTerm.trim(),
       abbreviation: input.abbreviation?.trim() || undefined,
       notes: input.notes?.trim() || undefined,
+      contributedById: input.contributedById,
+      contributedByName: input.contributedByName?.trim() || undefined,
       createdAt: now,
       updatedAt: now,
     };
@@ -638,6 +996,8 @@ export class TranslateDatabase {
           vietnamese_term: string;
           abbreviation: string | null;
           notes: string | null;
+          contributed_by_id: string | null;
+          contributed_by_name: string | null;
           created_at: string;
         }
       | undefined;
@@ -669,6 +1029,8 @@ export class TranslateDatabase {
       vietnameseTerm: nextVi,
       abbreviation: nextAbbr ?? undefined,
       notes: nextNotes ?? undefined,
+      contributedById: existing.contributed_by_id ?? undefined,
+      contributedByName: existing.contributed_by_name ?? undefined,
       createdAt: existing.created_at,
       updatedAt: now,
     };
@@ -687,7 +1049,8 @@ export class TranslateDatabase {
       vietnameseTerm: string;
       abbreviation?: string;
       notes?: string;
-    }>
+    }>,
+    contributor?: { id?: string; displayName?: string }
   ): { inserted: number; updated: number; skipped: number } {
     const now = new Date().toISOString();
     let inserted = 0;
@@ -700,8 +1063,8 @@ export class TranslateDatabase {
     );
     const insertStmt = this.db.prepare(
       `INSERT INTO glossary_terms
-       (id, category_id, language, source_term, vietnamese_term, abbreviation, notes, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, category_id, language, source_term, vietnamese_term, abbreviation, notes, contributed_by_id, contributed_by_name, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const updateStmt = this.db.prepare(
       `UPDATE glossary_terms
@@ -739,6 +1102,8 @@ export class TranslateDatabase {
             vi,
             item.abbreviation?.trim() || null,
             item.notes?.trim() || null,
+            contributor?.id ?? null,
+            contributor?.displayName ?? null,
             now,
             now
           );
@@ -752,6 +1117,153 @@ export class TranslateDatabase {
     }
 
     return { inserted, updated, skipped };
+  }
+
+  // ===================== GLOSSARY CONTRIBUTIONS (APPROVAL QUEUE) =====================
+
+  createContribution(input: {
+    categoryId: string;
+    language: ForeignLanguageCode;
+    sourceTerm: string;
+    vietnameseTerm: string;
+    abbreviation?: string;
+    notes?: string;
+    submittedByUserId?: string;
+    submittedByName: string;
+  }): GlossaryContribution {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO glossary_contributions
+         (id, category_id, language, source_term, vietnamese_term, abbreviation, notes, submitted_by_user_id, submitted_by_name, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+      )
+      .run(
+        id,
+        input.categoryId,
+        input.language,
+        input.sourceTerm.trim(),
+        input.vietnameseTerm.trim(),
+        input.abbreviation?.trim() || null,
+        input.notes?.trim() || null,
+        input.submittedByUserId ?? null,
+        input.submittedByName.trim() || 'Thành viên đóng góp',
+        now
+      );
+
+    return this.listContributions().find((c) => c.id === id)!;
+  }
+
+  listContributions(status?: ContributionStatus): GlossaryContribution[] {
+    const sql = `
+      SELECT gc.*, c.name as category_name
+      FROM glossary_contributions gc
+      LEFT JOIN glossary_categories c ON c.id = gc.category_id
+      ${status ? 'WHERE gc.status = ?' : ''}
+      ORDER BY CASE gc.status WHEN 'pending' THEN 0 ELSE 1 END, gc.created_at DESC
+      LIMIT 200
+    `;
+    const rows = (status ? this.db.prepare(sql).all(status) : this.db.prepare(sql).all()) as Array<{
+      id: string;
+      category_id: string;
+      category_name: string | null;
+      language: ForeignLanguageCode;
+      source_term: string;
+      vietnamese_term: string;
+      abbreviation: string | null;
+      notes: string | null;
+      submitted_by_user_id: string | null;
+      submitted_by_name: string;
+      status: ContributionStatus;
+      reviewed_by_name: string | null;
+      review_note: string | null;
+      created_at: string;
+      reviewed_at: string | null;
+    }>;
+
+    return rows.map((r) => ({
+      id: r.id,
+      categoryId: r.category_id,
+      categoryName: r.category_name ?? undefined,
+      language: r.language,
+      sourceTerm: r.source_term,
+      vietnameseTerm: r.vietnamese_term,
+      abbreviation: r.abbreviation ?? undefined,
+      notes: r.notes ?? undefined,
+      submittedByUserId: r.submitted_by_user_id ?? undefined,
+      submittedByName: r.submitted_by_name,
+      status: r.status,
+      reviewedByName: r.reviewed_by_name ?? undefined,
+      reviewNote: r.review_note ?? undefined,
+      createdAt: r.created_at,
+      reviewedAt: r.reviewed_at ?? undefined,
+    }));
+  }
+
+  approveContribution(
+    id: string,
+    reviewer: UserAccount,
+    reviewNote?: string
+  ): { contribution: GlossaryContribution; term: GlossaryTerm } | null {
+    const row = this.db
+      .prepare('SELECT * FROM glossary_contributions WHERE id = ?')
+      .get(id) as
+      | {
+          id: string;
+          category_id: string;
+          language: ForeignLanguageCode;
+          source_term: string;
+          vietnamese_term: string;
+          abbreviation: string | null;
+          notes: string | null;
+          submitted_by_user_id: string | null;
+          submitted_by_name: string;
+          status: ContributionStatus;
+        }
+      | undefined;
+    if (!row) return null;
+
+    const term = this.createTerm({
+      categoryId: row.category_id,
+      language: row.language,
+      sourceTerm: row.source_term,
+      vietnameseTerm: row.vietnamese_term,
+      abbreviation: row.abbreviation ?? undefined,
+      notes: row.notes ?? undefined,
+      contributedById: row.submitted_by_user_id ?? reviewer.id,
+      contributedByName: row.submitted_by_name,
+    });
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE glossary_contributions
+         SET status = 'approved', reviewed_by_user_id = ?, reviewed_by_name = ?, review_note = ?, reviewed_at = ?
+         WHERE id = ?`
+      )
+      .run(reviewer.id, reviewer.displayName, reviewNote?.trim() || null, now, id);
+
+    const updated = this.listContributions().find((c) => c.id === id)!;
+    return { contribution: updated, term };
+  }
+
+  rejectContribution(
+    id: string,
+    reviewer: UserAccount,
+    reviewNote?: string
+  ): GlossaryContribution | null {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE glossary_contributions
+         SET status = 'rejected', reviewed_by_user_id = ?, reviewed_by_name = ?, review_note = ?, reviewed_at = ?
+         WHERE id = ?`
+      )
+      .run(reviewer.id, reviewer.displayName, reviewNote?.trim() || null, now, id);
+
+    if (Number(res.changes) === 0) return null;
+    return this.listContributions().find((c) => c.id === id) ?? null;
   }
 
   // ===================== SESSIONS & TRANSCRIPTS =====================
