@@ -7,6 +7,16 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Chọn nền tảng cần đóng gói (all / desktop / android)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - desktop
+          - android
 
 permissions:
   contents: write
@@ -28,7 +38,7 @@ jobs:
   build-desktop:
     name: Build Desktop Installer (${{ matrix.label }})
     needs: test-and-build
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'desktop' || inputs.target == ''))
     strategy:
       fail-fast: false
       matrix:
@@ -77,7 +87,7 @@ jobs:
   build-android-apk:
     name: Build Android APK
     needs: test-and-build
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'android' || inputs.target == ''))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,7 +98,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: android-actions/setup-android@v3
       - run: npm install
       - run: npm run build -w @nch/shared && npm run build -w @nch/web
       - name: Initialize Capacitor Android & configure microphone permissions
