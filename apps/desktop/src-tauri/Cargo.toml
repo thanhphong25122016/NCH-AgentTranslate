@@ -1,6 +1,6 @@
 [package]
 name = "nch-agent-translate"
-version = "1.0.0"
+version = "1.2.0"
 description = "NCH-AgentTranslate — He thong Phien dich AI Y te Real-time"
 authors = ["NCH-AgentTranslate"]
 edition = "2021"

@@ -113,6 +113,10 @@ jobs:
           if "RECORD_AUDIO" not in s:
               s = s.replace("<application", perms + "\n    <application", 1)
               open(p, "w").write(s)
+          g = "android/app/build.gradle"
+          gs = open(g).read()
+          gs = gs.replace("versionCode 1", "versionCode 120", 1).replace("versionName \"1.0\"", "versionName \"1.2.0\"", 1)
+          open(g, "w").write(gs)
           '
           npx cap sync android
       - name: Accept Android SDK licenses & compile Debug APK
@@ -125,24 +129,30 @@ jobs:
             echo "::error::Gradle build failed: ${ERR}"
             exit 1
           fi
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/NCH-AgentTranslate-1.2.0-Android.apk
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: NCH-AgentTranslate-Android-APK
-          path: apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          path: apps/mobile/android/app/build/outputs/apk/debug/NCH-AgentTranslate-1.2.0-Android.apk
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
     needs: [build-desktop, build-android-apk]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-desktop.result == 'success' || needs.build-android-apk.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
           merge-multiple: true
+      - name: Flatten installer files for Release upload
+        run: |
+          mkdir -p release-files
+          find release-artifacts -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.apk' \) -exec cp {} release-files/ \;
+          ls -lh release-files/
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: release-artifacts/*
+          files: release-files/*

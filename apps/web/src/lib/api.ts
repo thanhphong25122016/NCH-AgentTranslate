@@ -112,8 +112,15 @@ export async function detectRuntimeMode(): Promise<RuntimeMode> {
   const customServer = getStoredServerUrl();
   const isGitHubPages =
     typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io');
+  const isNativeShell =
+    typeof window !== 'undefined' &&
+    ('__TAURI_INTERNALS__' in window ||
+      'Capacitor' in window ||
+      window.location.protocol === 'tauri:' ||
+      window.location.protocol === 'capacitor:' ||
+      window.location.hostname === 'tauri.localhost');
 
-  if (isGitHubPages && !customServer) {
+  if ((isGitHubPages || isNativeShell) && !customServer) {
     currentRuntimeMode = 'standalone';
     return 'standalone';
   }
@@ -169,7 +176,7 @@ export const api = {
       ? Promise.resolve({
           status: 'ok',
           service: 'NCH-AgentTranslate (Standalone)',
-          version: '1.1.0',
+          version: '1.2.0',
           activeRooms: 0,
         })
       : apiFetch<{ status: string; service: string; version: string; activeRooms: number }>(

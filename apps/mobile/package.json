@@ -1,6 +1,6 @@
 {
   "name": "@nch/mobile",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Capacitor mobile wrapper for Android (.apk) and iOS packaging of NCH-AgentTranslate",
   "scripts": {
