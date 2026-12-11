@@ -295,24 +295,26 @@ export const GlossaryView: React.FC<GlossaryViewProps> = ({
         </div>
 
         <div className="bottom-actions">
-          <a
+          <button
             id="btn-glossary-template"
+            type="button"
             className="btn btn--sm"
-            href={api.glossaryTemplateUrl()}
-            download
+            onClick={() => api.downloadGlossaryTemplate()}
           >
             <FileSpreadsheet size={15} />
-            Tải file Excel mẫu
-          </a>
-          <a
+            Tải file mẫu
+          </button>
+          <button
             id="btn-glossary-export"
+            type="button"
             className="btn btn--sm"
-            href={api.glossaryExportUrl(selectedCatId || undefined, langFilter || undefined)}
-            download
+            onClick={() =>
+              api.downloadGlossaryExport(selectedCatId || undefined, langFilter || undefined)
+            }
           >
             <Download size={15} />
-            Xuất Excel
-          </a>
+            Xuất Excel / CSV
+          </button>
 
           {canEdit ? (
             <>

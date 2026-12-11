@@ -1,5 +1,7 @@
 # NCH-AgentTranslate — Hệ thống Phiên dịch AI Y tế Thời gian thực
 
+**Truy cập ngay bản Web chạy trực tiếp trên GitHub Pages:** https://thanhphong25122016.github.io/NCH-AgentTranslate/ *(tự động chạy chế độ độc lập trên trình duyệt, dùng ngay không cần cài đặt máy chủ; khi cài máy chủ riêng chỉ cần điền địa chỉ máy chủ trong mục Cài đặt)*.
+
 **NCH-AgentTranslate** là hệ thống phiên dịch viên AI chuyên ngành Y khoa (mặc định tối ưu cho **Nhi khoa & Hồi sức cấp cứu**), hỗ trợ phiên dịch trực tiếp 2 chiều giữa **Tiếng Anh (`EN`), Tiếng Pháp (`FR`), Tiếng Trung (`ZH`), Tiếng Nhật (`JA`) ↔ Tiếng Việt (`VI`)** cho hội thảo khoa học, hội nghị quốc tế và hội chẩn lâm sàng.
 
 ---

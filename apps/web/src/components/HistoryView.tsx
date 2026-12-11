@@ -224,15 +224,15 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ settings }) => {
                     <Sparkles size={14} />
                     {summarizing ? 'Đang tóm tắt...' : 'Tóm tắt bằng AI'}
                   </button>
-                  <a
+                  <button
                     id="btn-export-docx"
+                    type="button"
                     className="btn btn--sm"
-                    href={api.sessionExportUrl(detail.session.id, 'docx')}
-                    download
+                    onClick={() => api.downloadSessionExport(detail.session.id, 'docx')}
                   >
                     <FileText size={14} />
                     Word (.docx)
-                  </a>
+                  </button>
                   <button
                     id="btn-export-pdf"
                     type="button"
@@ -242,15 +242,15 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ settings }) => {
                     <Printer size={14} />
                     In / PDF
                   </button>
-                  <a
+                  <button
                     id="btn-export-srt"
+                    type="button"
                     className="btn btn--sm"
-                    href={api.sessionExportUrl(detail.session.id, 'srt')}
-                    download
+                    onClick={() => api.downloadSessionExport(detail.session.id, 'srt')}
                   >
                     <Subtitles size={14} />
                     Phụ đề (.srt)
-                  </a>
+                  </button>
                 </div>
               </div>
 

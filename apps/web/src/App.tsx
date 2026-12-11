@@ -31,6 +31,7 @@ import {
   AI_PROVIDER_CATALOG,
   FOREIGN_LANGUAGES,
   LANGUAGES,
+  matchGlossaryTerms,
   type AppSettings,
   type AudioSourceMode,
   type ForeignLanguageCode,
@@ -50,7 +51,13 @@ import { LedProjectionOverlay } from './components/LedProjectionOverlay';
 import { QrRoomModal } from './components/QrRoomModal';
 import { SettingsView } from './components/SettingsView';
 import { TwoWayView } from './components/TwoWayView';
-import { api, getClientApiKeys, resolveWsUrl } from './lib/api';
+import {
+  api,
+  detectRuntimeMode,
+  getClientApiKeys,
+  resolveWsUrl,
+  type RuntimeMode,
+} from './lib/api';
 import {
   isBrowserSpeechSupported,
   listAudioInputDevices,
@@ -61,6 +68,12 @@ import {
 } from './lib/audioCapture';
 import { StreamingAudioPlayer } from './lib/audioPlayer';
 import { renderHighlightedMedicalText } from './lib/highlight';
+import {
+  callDirectGeminiAudioTranslate,
+  openBrowserGeminiLiveSocket,
+  resolveStandaloneProviderCreds,
+  standaloneStore,
+} from './lib/standaloneRuntime';
 
 type MainTab = 'cabin' | 'twoway' | 'glossary' | 'history' | 'admin' | 'settings';
 
@@ -97,6 +110,7 @@ const InterpreterWorkspace: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [categories, setCategories] = useState<GlossaryCategory[]>([]);
   const [serverOnline, setServerOnline] = useState(true);
+  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>('server');
 
   // Auth & RBAC state
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
@@ -139,8 +153,15 @@ const InterpreterWorkspace: React.FC = () => {
   const [showLed, setShowLed] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
 
-  // Refs for active WebSocket, audio capture, browser STT, audio playback
+  // Refs for active WebSocket, standalone Gemini Live, audio capture, browser STT, audio playback
   const wsRef = useRef<WebSocket | null>(null);
+  const directLiveRef = useRef<{ sendPcm16: (b64: string) => void; close: () => void } | null>(
+    null
+  );
+  const standalonePcmChunksRef = useRef<string[]>([]);
+  const standaloneFlushTimerRef = useRef<number | null>(null);
+  const standaloneSeqRef = useRef<number>(0);
+  const standaloneSessionIdRef = useRef<string | null>(null);
   const captureRef = useRef<PcmCaptureHandle | null>(null);
   const browserSttRef = useRef<{ stop: () => void; setLang: (l: LanguageCode) => void } | null>(
     null
@@ -151,6 +172,8 @@ const InterpreterWorkspace: React.FC = () => {
 
   const loadInitialData = async () => {
     try {
+      const detected = await detectRuntimeMode();
+      setRuntimeMode(detected);
       const [s, cats, auth] = await Promise.all([
         api.getSettings(),
         api.listCategories(),
@@ -182,6 +205,10 @@ const InterpreterWorkspace: React.FC = () => {
       captureRef.current?.stop();
       browserSttRef.current?.stop();
       wsRef.current?.close();
+      directLiveRef.current?.close();
+      if (standaloneFlushTimerRef.current !== null) {
+        window.clearInterval(standaloneFlushTimerRef.current);
+      }
       playerRef.current?.stopAll();
     };
   }, []);
@@ -283,6 +310,13 @@ const InterpreterWorkspace: React.FC = () => {
     captureRef.current = null;
     browserSttRef.current?.stop();
     browserSttRef.current = null;
+    directLiveRef.current?.close();
+    directLiveRef.current = null;
+    if (standaloneFlushTimerRef.current !== null) {
+      window.clearInterval(standaloneFlushTimerRef.current);
+      standaloneFlushTimerRef.current = null;
+    }
+    standalonePcmChunksRef.current = [];
     playerRef.current?.stopAll();
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'session.stop' }));
@@ -293,6 +327,52 @@ const InterpreterWorkspace: React.FC = () => {
     setMicMuted(false);
     setPartialText(null);
     setWaveBars(new Array(18).fill(0.1));
+  };
+
+  const appendStandaloneSegment = (params: {
+    activeSessionId: string;
+    src: LanguageCode;
+    dst: LanguageCode;
+    sourceText: string;
+    translatedText: string;
+    providerUsed: NonNullable<AppSettings>['translationProvider'];
+    latencyMs?: number;
+    speakerLabel?: string;
+    terms: Awaited<ReturnType<typeof standaloneStore.listTerms>>;
+  }) => {
+    if (!params.sourceText.trim() && !params.translatedText.trim()) return;
+    standaloneSeqRef.current += 1;
+    const matchedTerms = matchGlossaryTerms({
+      sourceText: params.sourceText,
+      translatedText: params.translatedText,
+      sourceLang: params.src,
+      targetLang: params.dst,
+      terms: params.terms,
+    });
+    const seg: TranscriptSegment = {
+      id: `${Date.now()}-${standaloneSeqRef.current}`,
+      sessionId: params.activeSessionId,
+      sequence: standaloneSeqRef.current,
+      timestampMs: Date.now(),
+      speakerLabel: params.speakerLabel,
+      sourceLang: params.src,
+      targetLang: params.dst,
+      sourceText: params.sourceText.trim(),
+      translatedText: params.translatedText.trim(),
+      isFinal: true,
+      providerUsed: params.providerUsed,
+      latencyMs: params.latencyMs,
+      matchedTerms,
+    };
+    if (settings?.saveHistoryLocally !== false) {
+      standaloneStore.addLocalSegment(seg);
+    }
+    setPartialText(null);
+    setSegments((prev) => [...prev, seg]);
+    if (params.latencyMs) setLastLatencyMs(params.latencyMs);
+    if (enableTts) {
+      playerRef.current?.speakText(seg.translatedText, seg.targetLang, settings?.ttsRate ?? 1);
+    }
   };
 
   const startSession = async (override?: {
@@ -309,6 +389,204 @@ const InterpreterWorkspace: React.FC = () => {
     const sessionMode = override?.mode ?? (tab === 'twoway' ? 'two_way' : 'cabin');
     const shouldCaptureAudio = override?.captureAudio !== false;
 
+    // =================== BROWSER STANDALONE MODE (GitHub Pages / Local) ===================
+    if (runtimeMode === 'standalone') {
+      const terms = await standaloneStore.listTerms({ enabledOnly: true });
+      const activeProvider =
+        settings?.engineMode === 'expert_pipeline'
+          ? settings.translationProvider
+          : settings?.liveProvider ?? 'gemini';
+      const localSess = standaloneStore.createLocalSession({
+        title: `Hội thảo Y khoa ${new Date().toLocaleDateString('vi-VN')} ${new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
+        mode: sessionMode,
+        sourceLang: src,
+        targetLang: dst,
+        provider: activeProvider,
+        engineMode: settings?.engineMode ?? 'live_direct',
+        activeCategoryIds: enabledCategoryIds,
+      });
+      standaloneSessionIdRef.current = localSess.id;
+      standaloneSeqRef.current = 0;
+      setSessionId(localSess.id);
+      setRoomCode(null);
+      setIsLive(true);
+      setElapsedSec(0);
+
+      if (!shouldCaptureAudio) return;
+
+      const clientKeys = getClientApiKeys();
+      const geminiCreds = await resolveStandaloneProviderCreds('gemini', clientKeys);
+      let directLiveConnected = false;
+
+      // Try direct browser WebSocket to Gemini 4 Live Translate when Gemini key is available in Live mode
+      if (
+        (settings?.engineMode ?? 'live_direct') === 'live_direct' &&
+        (settings?.liveProvider ?? 'gemini') === 'gemini' &&
+        geminiCreds.apiKey
+      ) {
+        directLiveRef.current = openBrowserGeminiLiveSocket({
+          apiKey: geminiCreds.apiKey,
+          model: geminiCreds.liveModel || 'gemini-4-live-translate',
+          sourceLang: src,
+          targetLang: dst,
+          terms,
+          enableTts,
+          onReady: () => {
+            directLiveConnected = true;
+            setNotice({
+              level: 'info',
+              text: `Đã kết nối trực tiếp Gemini 4 Live Translate trên trình duyệt (đã nạp ${terms.length} thuật ngữ Nhi khoa).`,
+            });
+          },
+          onPartial: (s, t) => setPartialText({ sourceText: s, translatedText: t }),
+          onSegment: (s, t, latencyMs) =>
+            appendStandaloneSegment({
+              activeSessionId: localSess.id,
+              src,
+              dst,
+              sourceText: s,
+              translatedText: t,
+              providerUsed: 'gemini',
+              latencyMs,
+              terms,
+            }),
+          onAudioOutput: (b64) => {
+            if (enableTts) playerRef.current?.enqueuePcm24Base64(b64, 24000);
+          },
+          onError: (reason) => {
+            directLiveConnected = false;
+            directLiveRef.current = null;
+            setNotice({
+              level: 'warning',
+              text: `${reason}. Đang tự chuyển sang chế độ phân đoạn Gemini Audio trực tiếp.`,
+            });
+          },
+        });
+      }
+
+      // If user chose non-Gemini LLM or has no Gemini key, also enable Browser SpeechRecognition for microphone!
+      const useBrowserSpeech =
+        audioSourceMode === 'microphone' &&
+        isBrowserSpeechSupported() &&
+        (!geminiCreds.apiKey ||
+          (settings?.engineMode === 'expert_pipeline' && settings.sttProvider === 'browser'));
+
+      if (useBrowserSpeech) {
+        browserSttRef.current = startBrowserSpeechRecognition({
+          lang: src,
+          onInterim: (text) => setPartialText({ sourceText: text, translatedText: '' }),
+          onFinal: (text) => {
+            void standaloneStore
+              .translateLocalText({
+                text,
+                sourceLang: src,
+                targetLang: dst,
+                provider: activeProvider,
+                clientKeys,
+                terms,
+              })
+              .then((res) =>
+                appendStandaloneSegment({
+                  activeSessionId: localSess.id,
+                  src,
+                  dst,
+                  sourceText: text,
+                  translatedText: res.translatedText,
+                  providerUsed: activeProvider,
+                  latencyMs: res.latencyMs,
+                  terms,
+                })
+              )
+              .catch((err) =>
+                setNotice({
+                  level: 'error',
+                  text: err instanceof Error ? err.message : 'Lỗi dịch thuật AI',
+                })
+              );
+          },
+          onError: (err) => setNotice({ level: 'warning', text: err }),
+        });
+      }
+
+      // Rolling 4s Gemini Multimodal Audio chunk flush when Gemini key exists and Live WS isn't active
+      if (geminiCreds.apiKey && !useBrowserSpeech) {
+        let busy = false;
+        standaloneFlushTimerRef.current = window.setInterval(() => {
+          if (directLiveConnected || busy || standalonePcmChunksRef.current.length < 14) return;
+          busy = true;
+          const chunks = standalonePcmChunksRef.current.splice(0);
+          void callDirectGeminiAudioTranslate({
+            apiKey: geminiCreds.apiKey,
+            model: geminiCreds.model || 'gemini-2.5-flash',
+            pcmBase64Chunks: chunks,
+            sampleRate: 16000,
+            sourceLang: src,
+            targetLang: dst,
+            terms,
+          })
+            .then((res) => {
+              if (res.sourceText || res.translatedText) {
+                appendStandaloneSegment({
+                  activeSessionId: localSess.id,
+                  src,
+                  dst,
+                  sourceText: res.sourceText,
+                  translatedText: res.translatedText,
+                  providerUsed: 'gemini',
+                  latencyMs: res.latencyMs,
+                  terms,
+                });
+              }
+            })
+            .catch((err) =>
+              setNotice({
+                level: 'error',
+                text: err instanceof Error ? err.message : 'Lỗi dịch luồng âm thanh Gemini',
+              })
+            )
+            .finally(() => {
+              busy = false;
+            });
+        }, 1200);
+      } else if (!geminiCreds.apiKey) {
+        setNotice({
+          level: 'warning',
+          text: 'Chế độ độc lập trên trình duyệt: Hãy vào mục Cài đặt (⚙) nhập API Key Google Gemini (có gói miễn phí) để phiên dịch âm thanh AI đầy đủ.',
+        });
+      }
+
+      try {
+        const handle = await startPcmAudioCapture({
+          sourceMode: audioSourceMode,
+          deviceId: selectedDeviceId || undefined,
+          onPcmChunk: (pcm16Base64) => {
+            if (directLiveRef.current && directLiveConnected) {
+              directLiveRef.current.sendPcm16(pcm16Base64);
+            } else if (!useBrowserSpeech) {
+              standalonePcmChunksRef.current.push(pcm16Base64);
+            }
+          },
+          onLevels: setWaveBars,
+          onEnded: () => {
+            setNotice({ level: 'info', text: 'Nguồn âm thanh đã dừng.' });
+            stopSession();
+          },
+        });
+        captureRef.current = handle;
+        void listAudioInputDevices().then(setDevices);
+      } catch (err) {
+        setNotice({
+          level: 'warning',
+          text:
+            err instanceof Error
+              ? `${err.message} (Bạn vẫn có thể nhập câu mẫu bên dưới để kiểm thử phiên dịch.)`
+              : 'Không thể mở micro — vẫn có thể nhập văn bản để kiểm thử dịch.',
+        });
+      }
+      return;
+    }
+
+    // =================== HOSPITAL SERVER WEBSOCKET MODE ===================
     const ws = new WebSocket(resolveWsUrl());
     wsRef.current = ws;
 
@@ -393,7 +671,6 @@ const InterpreterWorkspace: React.FC = () => {
           },
         });
         captureRef.current = handle;
-        // Refresh device labels after permission granted
         void listAudioInputDevices().then(setDevices);
       } catch (err) {
         setNotice({
@@ -467,6 +744,63 @@ const InterpreterWorkspace: React.FC = () => {
   ) => {
     const clean = text.trim();
     if (!clean) return;
+
+    if (runtimeMode === 'standalone') {
+      const terms = await standaloneStore.listTerms({ enabledOnly: true });
+      const activeProvider =
+        settings?.engineMode === 'expert_pipeline'
+          ? settings.translationProvider
+          : settings?.liveProvider ?? 'gemini';
+      let sid = standaloneSessionIdRef.current;
+      if (!sid) {
+        const created = standaloneStore.createLocalSession({
+          title: `Hội thảo Y khoa ${new Date().toLocaleDateString('vi-VN')} ${new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
+          mode: tab === 'twoway' ? 'two_way' : 'cabin',
+          sourceLang: src,
+          targetLang: dst,
+          provider: activeProvider,
+          engineMode: settings?.engineMode ?? 'live_direct',
+          activeCategoryIds: enabledCategoryIds,
+        });
+        sid = created.id;
+        standaloneSessionIdRef.current = sid;
+        setSessionId(sid);
+      }
+
+      try {
+        const res = await standaloneStore.translateLocalText({
+          text: clean,
+          sourceLang: src,
+          targetLang: dst,
+          provider: activeProvider,
+          clientKeys: getClientApiKeys(),
+          terms,
+        });
+        appendStandaloneSegment({
+          activeSessionId: sid,
+          src,
+          dst,
+          sourceText: clean,
+          translatedText: res.translatedText,
+          providerUsed: activeProvider,
+          latencyMs: res.latencyMs,
+          speakerLabel,
+          terms,
+        });
+        if (res.usedDemoFallback) {
+          setNotice({
+            level: 'warning',
+            text: `Đang chạy chế độ khớp từ điển mẫu vì chưa nhập API Key ${activeProvider.toUpperCase()}. Nhấn biểu tượng Cài đặt (⚙) để dán API Key Gemini/OpenAI/Claude/Grok.`,
+          });
+        }
+      } catch (err) {
+        setNotice({
+          level: 'error',
+          text: err instanceof Error ? err.message : 'Lỗi dịch thuật AI',
+        });
+      }
+      return;
+    }
 
     if (!isLive || wsRef.current?.readyState !== WebSocket.OPEN) {
       await startSession({ src, dst, captureAudio: false });
@@ -606,13 +940,19 @@ const InterpreterWorkspace: React.FC = () => {
 
           <span
             className={`status-chip ${serverOnline ? '' : 'status-chip--offline'}`}
-            title="Trạng thái máy chủ trung tâm"
+            title={
+              runtimeMode === 'standalone'
+                ? 'Đang chạy độc lập trực tiếp trên trình duyệt (GitHub Pages / Cục bộ)'
+                : 'Trạng thái máy chủ trung tâm'
+            }
           >
             {serverOnline ? <Wifi size={13} /> : <WifiOff size={13} />}
             {serverOnline
               ? lastLatencyMs
                 ? `${lastLatencyMs}ms · Kết nối tốt`
-                : 'Máy chủ sẵn sàng'
+                : runtimeMode === 'standalone'
+                  ? 'Chạy độc lập (Trình duyệt)'
+                  : 'Máy chủ sẵn sàng'
               : 'Mất kết nối server'}
           </span>
 
@@ -1101,14 +1441,14 @@ const InterpreterWorkspace: React.FC = () => {
                 </button>
 
                 {sessionId ? (
-                  <a
+                  <button
                     id="btn-download-current-docx"
+                    type="button"
                     className="btn"
-                    href={api.sessionExportUrl(sessionId, 'docx')}
-                    download
+                    onClick={() => api.downloadSessionExport(sessionId, 'docx')}
                   >
                     <Download size={15} /> Xuất biên bản Word
-                  </a>
+                  </button>
                 ) : (
                   <button
                     type="button"

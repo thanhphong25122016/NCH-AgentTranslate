@@ -15,10 +15,19 @@ import type {
   UserAccount,
   UserRole,
 } from '@nch/shared';
+import { standaloneStore } from './standaloneRuntime';
 
 const SERVER_URL_STORAGE_KEY = 'nch_server_base_url';
 const CLIENT_KEYS_STORAGE_KEY = 'nch_client_api_keys';
 const AUTH_TOKEN_STORAGE_KEY = 'nch_auth_token';
+
+export type RuntimeMode = 'server' | 'standalone';
+
+let currentRuntimeMode: RuntimeMode = 'server';
+
+export function getRuntimeMode(): RuntimeMode {
+  return currentRuntimeMode;
+}
 
 export function getStoredServerUrl(): string {
   try {
@@ -94,6 +103,41 @@ export function resolveWsUrl(): string {
   return `${proto}//${window.location.host}/ws`;
 }
 
+/**
+ * Automatically probes whether a live NCH Backend Server is reachable.
+ * On GitHub Pages (or offline desktop/mobile before configuring a hospital server),
+ * switches seamlessly into full-featured Browser Standalone Mode.
+ */
+export async function detectRuntimeMode(): Promise<RuntimeMode> {
+  const customServer = getStoredServerUrl();
+  const isGitHubPages =
+    typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io');
+
+  if (isGitHubPages && !customServer) {
+    currentRuntimeMode = 'standalone';
+    return 'standalone';
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 2200);
+    const res = await fetch(`${resolveApiBase()}/api/health`, { signal: controller.signal });
+    window.clearTimeout(timer);
+    if (res.ok) {
+      const data = (await res.json()) as { status?: string };
+      if (data.status === 'ok') {
+        currentRuntimeMode = 'server';
+        return 'server';
+      }
+    }
+  } catch {
+    // Fallback cleanly to browser standalone mode
+  }
+
+  currentRuntimeMode = 'standalone';
+  return 'standalone';
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getAuthToken();
   const res = await fetch(`${resolveApiBase()}${path}`, {
@@ -121,38 +165,63 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () =>
-    apiFetch<{ status: string; service: string; version: string; activeRooms: number }>(
-      '/api/health'
-    ),
+    currentRuntimeMode === 'standalone'
+      ? Promise.resolve({
+          status: 'ok',
+          service: 'NCH-AgentTranslate (Standalone)',
+          version: '1.1.0',
+          activeRooms: 0,
+        })
+      : apiFetch<{ status: string; service: string; version: string; activeRooms: number }>(
+          '/api/health'
+        ),
 
   // Auth
-  authMe: () => apiFetch<AuthStatusResponse>('/api/auth/me'),
+  authMe: (): Promise<AuthStatusResponse> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.authMe(getAuthToken())
+      : apiFetch<AuthStatusResponse>('/api/auth/me'),
 
   login: async (username: string, password: string): Promise<AuthSessionResponse> => {
-    const res = await apiFetch<AuthSessionResponse>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
-    });
+    const res =
+      currentRuntimeMode === 'standalone'
+        ? await standaloneStore.login(username, password)
+        : await apiFetch<AuthSessionResponse>('/api/auth/login', {
+            method: 'POST',
+            body: JSON.stringify({ username, password }),
+          });
     setAuthToken(res.token);
     return res;
   },
 
   logout: async (): Promise<void> => {
     try {
-      await apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+      if (currentRuntimeMode === 'standalone') {
+        await standaloneStore.logout(getAuthToken());
+      } else {
+        await apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+      }
     } finally {
       setAuthToken(null);
     }
   },
 
-  changePassword: (currentPassword: string, newPassword: string) =>
-    apiFetch<{ ok: boolean }>('/api/auth/change-password', {
+  changePassword: async (currentPassword: string, newPassword: string) => {
+    if (currentRuntimeMode === 'standalone') {
+      await standaloneStore.changePassword(getAuthToken(), currentPassword, newPassword);
+      return { ok: true };
+    }
+    return apiFetch<{ ok: boolean }>('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword }),
-    }),
+    });
+  },
 
   // Admin User Management
-  adminListUsers: () => apiFetch<UserAccount[]>('/api/admin/users'),
+  adminListUsers: (): Promise<UserAccount[]> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.adminListUsers(getAuthToken())
+      : apiFetch<UserAccount[]>('/api/admin/users'),
 
   adminCreateUser: (payload: {
     username: string;
@@ -160,11 +229,13 @@ export const api = {
     department?: string;
     role: UserRole;
     password: string;
-  }) =>
-    apiFetch<UserAccount>('/api/admin/users', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }): Promise<UserAccount> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.adminCreateUser(getAuthToken(), payload)
+      : apiFetch<UserAccount>('/api/admin/users', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
 
   adminUpdateUser: (
     id: string,
@@ -175,25 +246,34 @@ export const api = {
       isActive?: boolean;
       newPassword?: string;
     }
-  ) =>
-    apiFetch<UserAccount>(`/api/admin/users/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    }),
+  ): Promise<UserAccount> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.adminUpdateUser(getAuthToken(), id, patch)
+      : apiFetch<UserAccount>(`/api/admin/users/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }),
 
-  adminDeleteUser: (id: string) =>
-    apiFetch<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+  adminDeleteUser: (id: string): Promise<{ ok: boolean }> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.adminDeleteUser(getAuthToken(), id)
+      : apiFetch<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
 
   // Settings
-  getSettings: () => apiFetch<AppSettings>('/api/settings'),
+  getSettings: (): Promise<AppSettings> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.getSettings()
+      : apiFetch<AppSettings>('/api/settings'),
 
-  updateSettings: (patch: Record<string, unknown>) =>
-    apiFetch<AppSettings>('/api/settings', {
-      method: 'PUT',
-      body: JSON.stringify(patch),
-    }),
+  updateSettings: (patch: Record<string, unknown>): Promise<AppSettings> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.updateSettings(patch)
+      : apiFetch<AppSettings>('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify(patch),
+        }),
 
   testProvider: (payload: {
     provider: AIProviderId;
@@ -201,48 +281,62 @@ export const api = {
     model?: string;
     baseUrl?: string;
   }) =>
-    apiFetch<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }>(
-      '/api/settings/test-provider',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.testProvider(payload)
+      : apiFetch<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }>(
+          '/api/settings/test-provider',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
 
   // Glossary Categories & Terms
-  listCategories: () => apiFetch<GlossaryCategory[]>('/api/glossary/categories'),
+  listCategories: (): Promise<GlossaryCategory[]> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.listCategories()
+      : apiFetch<GlossaryCategory[]>('/api/glossary/categories'),
 
   createCategory: (payload: {
     name: string;
     description?: string;
     specialty?: string;
     enabled?: boolean;
-  }) =>
-    apiFetch<GlossaryCategory>('/api/glossary/categories', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }): Promise<GlossaryCategory> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.createCategory(getAuthToken(), payload)
+      : apiFetch<GlossaryCategory>('/api/glossary/categories', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
 
   updateCategory: (
     id: string,
     patch: { name?: string; description?: string; specialty?: string; enabled?: boolean }
-  ) =>
-    apiFetch<GlossaryCategory>(`/api/glossary/categories/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    }),
+  ): Promise<GlossaryCategory> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.updateCategory(getAuthToken(), id, patch)
+      : apiFetch<GlossaryCategory>(`/api/glossary/categories/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }),
 
-  deleteCategory: (id: string) =>
-    apiFetch<{ ok: boolean }>(`/api/glossary/categories/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+  deleteCategory: (id: string): Promise<{ ok: boolean }> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.deleteCategory(getAuthToken(), id)
+      : apiFetch<{ ok: boolean }>(`/api/glossary/categories/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
 
   listTerms: (params?: {
     categoryId?: string;
     language?: ForeignLanguageCode;
     search?: string;
     enabledOnly?: boolean;
-  }) => {
+  }): Promise<GlossaryTerm[]> => {
+    if (currentRuntimeMode === 'standalone') {
+      return standaloneStore.listTerms(params);
+    }
     const qs = new URLSearchParams();
     if (params?.categoryId) qs.set('categoryId', params.categoryId);
     if (params?.language) qs.set('language', params.language);
@@ -259,11 +353,13 @@ export const api = {
     vietnameseTerm: string;
     abbreviation?: string;
     notes?: string;
-  }) =>
-    apiFetch<GlossaryTerm>('/api/glossary/terms', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }): Promise<GlossaryTerm> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.createTerm(getAuthToken(), payload)
+      : apiFetch<GlossaryTerm>('/api/glossary/terms', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
 
   updateTerm: (
     id: string,
@@ -275,18 +371,25 @@ export const api = {
       abbreviation?: string;
       notes?: string;
     }
-  ) =>
-    apiFetch<GlossaryTerm>(`/api/glossary/terms/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    }),
+  ): Promise<GlossaryTerm> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.updateTerm(getAuthToken(), id, patch)
+      : apiFetch<GlossaryTerm>(`/api/glossary/terms/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }),
 
-  deleteTerm: (id: string) =>
-    apiFetch<{ ok: boolean }>(`/api/glossary/terms/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+  deleteTerm: (id: string): Promise<{ ok: boolean }> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.deleteTerm(getAuthToken(), id)
+      : apiFetch<{ ok: boolean }>(`/api/glossary/terms/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
 
   importGlossaryExcel: (file: File, categoryId: string, defaultLanguage: ForeignLanguageCode) => {
+    if (currentRuntimeMode === 'standalone') {
+      return standaloneStore.importGlossaryCsv(getAuthToken(), file, categoryId, defaultLanguage);
+    }
     const form = new FormData();
     form.append('file', file);
     const qs = new URLSearchParams({ categoryId, defaultLanguage });
@@ -311,75 +414,113 @@ export const api = {
     abbreviation?: string;
     notes?: string;
     submittedByName?: string;
-  }) =>
-    apiFetch<GlossaryContribution>('/api/glossary/contributions', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }): Promise<GlossaryContribution> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.submitContribution(getAuthToken(), payload)
+      : apiFetch<GlossaryContribution>('/api/glossary/contributions', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
 
-  listContributions: (status?: ContributionStatus) => {
+  listContributions: (status?: ContributionStatus): Promise<GlossaryContribution[]> => {
+    if (currentRuntimeMode === 'standalone') {
+      return standaloneStore.listContributions(getAuthToken(), status);
+    }
     const qs = status ? `?status=${encodeURIComponent(status)}` : '';
     return apiFetch<GlossaryContribution[]>(`/api/glossary/contributions${qs}`);
   },
 
   approveContribution: (id: string, reviewNote?: string) =>
-    apiFetch<{ contribution: GlossaryContribution; term: GlossaryTerm }>(
-      `/api/glossary/contributions/${encodeURIComponent(id)}/approve`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ reviewNote }),
-      }
-    ),
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.approveContribution(getAuthToken(), id, reviewNote)
+      : apiFetch<{ contribution: GlossaryContribution; term: GlossaryTerm }>(
+          `/api/glossary/contributions/${encodeURIComponent(id)}/approve`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ reviewNote }),
+          }
+        ),
 
-  rejectContribution: (id: string, reviewNote?: string) =>
-    apiFetch<GlossaryContribution>(
-      `/api/glossary/contributions/${encodeURIComponent(id)}/reject`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ reviewNote }),
-      }
-    ),
+  rejectContribution: (id: string, reviewNote?: string): Promise<GlossaryContribution> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.rejectContribution(getAuthToken(), id, reviewNote)
+      : apiFetch<GlossaryContribution>(
+          `/api/glossary/contributions/${encodeURIComponent(id)}/reject`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ reviewNote }),
+          }
+        ),
 
-  glossaryTemplateUrl: () => `${resolveApiBase()}/api/glossary/template`,
+  downloadGlossaryTemplate: () => {
+    if (currentRuntimeMode === 'standalone') {
+      standaloneStore.downloadGlossaryTemplateCsv();
+      return;
+    }
+    window.open(`${resolveApiBase()}/api/glossary/template`, '_blank');
+  },
 
-  glossaryExportUrl: (categoryId?: string, language?: ForeignLanguageCode) => {
+  downloadGlossaryExport: (categoryId?: string, language?: ForeignLanguageCode) => {
+    if (currentRuntimeMode === 'standalone') {
+      void standaloneStore.downloadGlossaryExportCsv(categoryId, language);
+      return;
+    }
     const qs = new URLSearchParams();
     if (categoryId) qs.set('categoryId', categoryId);
     if (language) qs.set('language', language);
     const q = qs.toString();
-    return `${resolveApiBase()}/api/glossary/export${q ? `?${q}` : ''}`;
+    window.open(`${resolveApiBase()}/api/glossary/export${q ? `?${q}` : ''}`, '_blank');
   },
 
   // Sessions & Exports
-  listSessions: () => apiFetch<ConferenceSession[]>('/api/sessions'),
+  listSessions: (): Promise<ConferenceSession[]> =>
+    currentRuntimeMode === 'standalone'
+      ? Promise.resolve(standaloneStore.listSessions())
+      : apiFetch<ConferenceSession[]>('/api/sessions'),
 
-  getSession: (id: string) =>
-    apiFetch<{ session: ConferenceSession; segments: TranscriptSegment[] }>(
-      `/api/sessions/${encodeURIComponent(id)}`
-    ),
+  getSession: (id: string): Promise<{ session: ConferenceSession; segments: TranscriptSegment[] }> =>
+    currentRuntimeMode === 'standalone'
+      ? Promise.resolve(standaloneStore.getSession(id))
+      : apiFetch<{ session: ConferenceSession; segments: TranscriptSegment[] }>(
+          `/api/sessions/${encodeURIComponent(id)}`
+        ),
 
-  renameSession: (id: string, title: string) =>
-    apiFetch<ConferenceSession>(`/api/sessions/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ title }),
-    }),
+  renameSession: (id: string, title: string): Promise<ConferenceSession> =>
+    currentRuntimeMode === 'standalone'
+      ? Promise.resolve(standaloneStore.renameSession(id, title))
+      : apiFetch<ConferenceSession>(`/api/sessions/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ title }),
+        }),
 
-  deleteSession: (id: string) =>
-    apiFetch<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+  deleteSession: (id: string): Promise<{ ok: boolean }> =>
+    currentRuntimeMode === 'standalone'
+      ? Promise.resolve(standaloneStore.deleteSession(id))
+      : apiFetch<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
 
   summarizeSession: (id: string, provider?: AIProviderId, clientApiKey?: string) =>
-    apiFetch<{ summaryMarkdown: string; provider: AIProviderId }>(
-      `/api/sessions/${encodeURIComponent(id)}/summarize`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ provider, clientApiKey }),
-      }
-    ),
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.summarizeSession(id, provider, clientApiKey)
+      : apiFetch<{ summaryMarkdown: string; provider: AIProviderId }>(
+          `/api/sessions/${encodeURIComponent(id)}/summarize`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ provider, clientApiKey }),
+          }
+        ),
 
-  sessionExportUrl: (id: string, format: 'docx' | 'srt' | 'txt') =>
-    `${resolveApiBase()}/api/sessions/${encodeURIComponent(id)}/export/${format}`,
+  downloadSessionExport: (id: string, format: 'docx' | 'srt' | 'txt') => {
+    if (currentRuntimeMode === 'standalone') {
+      standaloneStore.downloadLocalSession(id, format);
+      return;
+    }
+    window.open(
+      `${resolveApiBase()}/api/sessions/${encodeURIComponent(id)}/export/${format}`,
+      '_blank'
+    );
+  },
 
   getRoom: (code: string) => apiFetch<LiveRoomInfo>(`/api/rooms/${encodeURIComponent(code)}`),
 
