@@ -1,0 +1,27 @@
+{
+  "name": "nch-agent-translate",
+  "version": "1.0.0",
+  "private": true,
+  "description": "NCH-AgentTranslate — Hệ thống Phiên dịch Y tế Thời gian thực Đa nền tảng (Server-First + Web/PWA + Desktop + Mobile)",
+  "workspaces": [
+    "packages/shared",
+    "apps/server",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,green \"npm run dev -w @nch/server\" \"npm run dev -w @nch/web\"",
+    "dev:server": "npm run dev -w @nch/server",
+    "dev:web": "npm run dev -w @nch/web",
+    "build": "npm run build -w @nch/shared && npm run build -w @nch/web && npm run build -w @nch/server",
+    "start": "npm run start -w @nch/server",
+    "test": "npm run test -w @nch/shared && npm run test -w @nch/server",
+    "typecheck": "npm run build -w @nch/shared && npm run typecheck -w @nch/server && npm run typecheck -w @nch/web"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

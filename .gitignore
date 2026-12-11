@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Local database & encrypted secrets
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+.env.*.local
+
+# Tauri & Mobile build artifacts
+apps/desktop/src-tauri/target/
+apps/mobile/android/app/build/
+apps/mobile/android/.gradle/
+apps/mobile/ios/App/Pods/
+apps/mobile/ios/App/build/
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,42 @@
+services:
+  nch-translate:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: nch-agent-translate
+    restart: unless-stopped
+    environment:
+      - PORT=3080
+      - HOST=0.0.0.0
+      - NCH_DATA_DIR=/app/data
+      - NCH_PUBLIC_URL=${NCH_PUBLIC_URL:-https://localhost}
+      - NCH_MASTER_SECRET=${NCH_MASTER_SECRET:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - XAI_API_KEY=${XAI_API_KEY:-}
+    volumes:
+      - nch_data:/app/data
+    ports:
+      - "3080:3080"
+
+  caddy-https:
+    image: caddy:2-alpine
+    container_name: nch-caddy-https
+    restart: unless-stopped
+    depends_on:
+      - nch-translate
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - NCH_DOMAIN=${NCH_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  nch_data:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildMedicalSystemInstruction,
+  matchGlossaryTerms,
+  SEED_GLOSSARY_TERMS,
+  type GlossaryTerm,
+} from './index.js';
+
+const mockTerms: GlossaryTerm[] = SEED_GLOSSARY_TERMS.map((item, idx) => ({
+  ...item,
+  id: `seed-${idx}`,
+  createdAt: '2026-12-10T00:00:00Z',
+  updatedAt: '2026-12-10T00:00:00Z',
+}));
+
+test('buildMedicalSystemInstruction injects English pediatric terms for en -> vi', () => {
+  const prompt = buildMedicalSystemInstruction({
+    sourceLang: 'en',
+    targetLang: 'vi',
+    terms: mockTerms,
+  });
+
+  assert.match(prompt, /Tetralogy of Fallot/);
+  assert.match(prompt, /Tứ chứng Fallot/);
+  assert.match(prompt, /ECMO/);
+  assert.doesNotMatch(prompt, /法洛四联症/);
+});
+
+test('buildMedicalSystemInstruction reverses direction cleanly for vi -> ja', () => {
+  const prompt = buildMedicalSystemInstruction({
+    sourceLang: 'vi',
+    targetLang: 'ja',
+    terms: mockTerms,
+  });
+
+  assert.match(prompt, /"Tứ chứng Fallot" => "ファロー四徴症"/);
+});
+
+test('matchGlossaryTerms highlights Latin, abbreviation, and CJK medical terms', () => {
+  const enMatches = matchGlossaryTerms({
+    sourceText: 'The 3-month-old infant with Tetralogy of Fallot required ECMO support.',
+    translatedText: 'Trẻ 3 tháng tuổi mắc Tứ chứng Fallot cần hỗ trợ ECMO.',
+    sourceLang: 'en',
+    targetLang: 'vi',
+    terms: mockTerms,
+  });
+
+  const enNames = enMatches.map((m) => m.sourceTerm);
+  assert.ok(enNames.includes('Tetralogy of Fallot'));
+  assert.ok(enNames.includes('Extracorporeal Membrane Oxygenation'));
+
+  const zhMatches = matchGlossaryTerms({
+    sourceText: '患儿确诊为法洛四联症并入住儿科重症监护室。',
+    translatedText: 'Bệnh nhi được chẩn đoán Tứ chứng Fallot và nhập khoa Hồi sức tích cực Nhi.',
+    sourceLang: 'zh',
+    targetLang: 'vi',
+    terms: mockTerms,
+  });
+
+  const zhNames = zhMatches.map((m) => m.sourceTerm);
+  assert.ok(zhNames.includes('法洛四联症'));
+  assert.ok(zhNames.includes('儿科重症监护室'));
+});

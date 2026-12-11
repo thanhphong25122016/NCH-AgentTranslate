@@ -1,0 +1,11 @@
+{$NCH_DOMAIN:localhost} {
+	# Tự động cấp chứng chỉ SSL:
+	# - Nếu NCH_DOMAIN là tên miền thật trỏ về server -> Let's Encrypt tự động.
+	# - Nếu chạy nội bộ (localhost / IP LAN) -> bỏ chú thích dòng "tls internal" bên dưới.
+	# tls internal
+
+	encode gzip zstd
+	reverse_proxy nch-translate:3080 {
+		flush_interval -1
+	}
+}

@@ -1,0 +1,18 @@
+[package]
+name = "nch-agent-translate"
+version = "1.0.0"
+description = "NCH-AgentTranslate — He thong Phien dich AI Y te Real-time"
+authors = ["NCH-AgentTranslate"]
+edition = "2021"
+
+[lib]
+name = "nch_agent_translate_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

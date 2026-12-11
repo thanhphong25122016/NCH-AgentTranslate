@@ -1,0 +1,13 @@
+{
+  "name": "@nch/desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tauri 2.0 desktop wrapper for Windows (.exe/.msi) and macOS (.dmg)",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.4.0"
+  }
+}

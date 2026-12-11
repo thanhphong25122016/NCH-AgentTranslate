@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NCH-AgentTranslate",
+  "version": "1.0.0",
+  "identifier": "vn.org.nch.agenttranslate",
+  "build": {
+    "beforeDevCommand": "npm run dev -w @nch/web",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm run build -w @nch/shared && npm run build -w @nch/web",
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "NCH-AgentTranslate — Phiên dịch AI Y tế Real-time",
+        "width": 1380,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      }
+    }
+  }
+}

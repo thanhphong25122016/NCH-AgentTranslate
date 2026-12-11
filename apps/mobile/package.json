@@ -1,0 +1,20 @@
+{
+  "name": "@nch/mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Capacitor mobile wrapper for Android (.apk) and iOS packaging of NCH-AgentTranslate",
+  "scripts": {
+    "sync": "npx cap sync",
+    "android:init": "npx cap add android",
+    "ios:init": "npx cap add ios",
+    "android:open": "npx cap open android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.1.0",
+    "@capacitor/core": "^7.1.0",
+    "@capacitor/ios": "^7.1.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.1.0"
+  }
+}

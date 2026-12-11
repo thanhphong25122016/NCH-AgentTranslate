@@ -1,0 +1,1077 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  ArrowLeftRight,
+  BookOpen,
+  Download,
+  History,
+  Maximize2,
+  MessageSquare,
+  Mic,
+  MicOff,
+  Monitor,
+  QrCode,
+  Radio,
+  Search,
+  Send,
+  Settings,
+  Sparkles,
+  Square,
+  Volume2,
+  VolumeX,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import {
+  AI_PROVIDER_CATALOG,
+  FOREIGN_LANGUAGES,
+  LANGUAGES,
+  type AppSettings,
+  type AudioSourceMode,
+  type ForeignLanguageCode,
+  type GlossaryCategory,
+  type LanguageCode,
+  type MatchedGlossaryTerm,
+  type TranscriptSegment,
+  type WsServerMessage,
+} from '@nch/shared';
+import { AudienceRoomView } from './components/AudienceRoomView';
+import { GlossaryView } from './components/GlossaryView';
+import { HistoryView } from './components/HistoryView';
+import { LedProjectionOverlay } from './components/LedProjectionOverlay';
+import { QrRoomModal } from './components/QrRoomModal';
+import { SettingsView } from './components/SettingsView';
+import { TwoWayView } from './components/TwoWayView';
+import { api, getClientApiKeys, resolveWsUrl } from './lib/api';
+import {
+  isBrowserSpeechSupported,
+  listAudioInputDevices,
+  startBrowserSpeechRecognition,
+  startPcmAudioCapture,
+  type AudioInputDeviceInfo,
+  type PcmCaptureHandle,
+} from './lib/audioCapture';
+import { StreamingAudioPlayer } from './lib/audioPlayer';
+import { renderHighlightedMedicalText } from './lib/highlight';
+
+type MainTab = 'cabin' | 'twoway' | 'glossary' | 'history' | 'settings';
+
+const SAMPLE_MEDICAL_SENTENCES: Record<LanguageCode, string> = {
+  en: 'We are now evaluating a 3-month-old infant diagnosed with Tetralogy of Fallot, presenting with severe cyanotic episodes and requiring ECMO support in the Pediatric Intensive Care Unit.',
+  fr: "Nous évaluons un nourrisson admis en réanimation pédiatrique pour tétralogie de Fallot avec détresse respiratoire néonatale nécessitant une oxygénation par membrane extracorporelle.",
+  zh: '我们正在评估一名入住儿科重症监护室的3个月大法洛四联症患儿，目前因严重缺氧发作已启动体外膜肺氧合支持治疗。',
+  ja: '小児集中治療室に入室したファロー四徴症の生後3か月の乳児を評価しており、重度の低酸素発作に対して体外式膜型人工肺による管理を開始しました。',
+  vi: 'Chúng tôi đang hội chẩn ca bệnh nhi 3 tháng tuổi mắc Tứ chứng Fallot có cơn tím thiếu oxy cấp cần hỗ trợ ECMO tại khoa Hồi sức tích cực Nhi.',
+};
+
+function formatDuration(sec: number): string {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
+}
+
+export const App: React.FC = () => {
+  const roomQuery = useMemo(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('room')?.trim().toUpperCase() || null;
+  }, []);
+
+  if (roomQuery) {
+    return <AudienceRoomView roomCode={roomQuery} />;
+  }
+
+  return <InterpreterWorkspace />;
+};
+
+const InterpreterWorkspace: React.FC = () => {
+
+  const [tab, setTab] = useState<MainTab>('cabin');
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [categories, setCategories] = useState<GlossaryCategory[]>([]);
+  const [serverOnline, setServerOnline] = useState(true);
+
+  // Language & Audio controls
+  const [sourceLang, setSourceLang] = useState<LanguageCode>('en');
+  const [targetLang, setTargetLang] = useState<LanguageCode>('vi');
+  const [audioSourceMode, setAudioSourceMode] = useState<AudioSourceMode>('microphone');
+  const [devices, setDevices] = useState<AudioInputDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [enableTts, setEnableTts] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [micMuted, setMicMuted] = useState(false);
+
+  // Live session state
+  const [isLive, setIsLive] = useState(false);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [roomCode, setRoomCode] = useState<string | null>(null);
+  const [viewerCount, setViewerCount] = useState(0);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
+  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [partialText, setPartialText] = useState<{
+    sourceText: string;
+    translatedText: string;
+  } | null>(null);
+  const [waveBars, setWaveBars] = useState<number[]>(() => new Array(18).fill(0.1));
+  const [notice, setNotice] = useState<{ level: 'info' | 'warning' | 'error'; text: string } | null>(
+    null
+  );
+
+  // Quick manual/sample text input for immediate conference testing
+  const [quickInput, setQuickInput] = useState('');
+
+  // Sidebar & overlays
+  const [glossarySearch, setGlossarySearch] = useState('');
+  const [selectedTermId, setSelectedTermId] = useState<string | null>(null);
+  const [showLed, setShowLed] = useState(false);
+  const [showQrModal, setShowQrModal] = useState(false);
+
+  // Refs for active WebSocket, audio capture, browser STT, audio playback
+  const wsRef = useRef<WebSocket | null>(null);
+  const captureRef = useRef<PcmCaptureHandle | null>(null);
+  const browserSttRef = useRef<{ stop: () => void; setLang: (l: LanguageCode) => void } | null>(
+    null
+  );
+  const playerRef = useRef<StreamingAudioPlayer | null>(null);
+  const sourceScrollRef = useRef<HTMLDivElement | null>(null);
+  const targetScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const loadInitialData = async () => {
+    try {
+      const [s, cats] = await Promise.all([api.getSettings(), api.listCategories()]);
+      setSettings(s);
+      setEnableTts(s.enableTts);
+      setCategories(cats);
+      setServerOnline(true);
+    } catch {
+      setServerOnline(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadInitialData();
+    void listAudioInputDevices().then(setDevices);
+    playerRef.current = new StreamingAudioPlayer();
+    return () => {
+      captureRef.current?.stop();
+      browserSttRef.current?.stop();
+      wsRef.current?.close();
+      playerRef.current?.stopAll();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isLive) return;
+    const id = setInterval(() => setElapsedSec((s) => s + 1), 1000);
+    return () => clearInterval(id);
+  }, [isLive]);
+
+  useEffect(() => {
+    if (!autoScroll) return;
+    if (sourceScrollRef.current) {
+      sourceScrollRef.current.scrollTop = sourceScrollRef.current.scrollHeight;
+    }
+    if (targetScrollRef.current) {
+      targetScrollRef.current.scrollTop = targetScrollRef.current.scrollHeight;
+    }
+  }, [segments, partialText, autoScroll]);
+
+  const enabledCategoryIds = useMemo(
+    () => categories.filter((c) => c.enabled).map((c) => c.id),
+    [categories]
+  );
+
+  const enabledTermCount = useMemo(
+    () => categories.filter((c) => c.enabled).reduce((sum, c) => sum + (c.termCount ?? 0), 0),
+    [categories]
+  );
+
+  // Aggregate unique detected medical terms from the active session for the right sidebar
+  const detectedTerms = useMemo(() => {
+    const map = new Map<string, MatchedGlossaryTerm>();
+    for (const seg of segments) {
+      for (const m of seg.matchedTerms) {
+        map.set(m.termId, m);
+      }
+    }
+    const all = Array.from(map.values()).reverse();
+    if (!glossarySearch.trim()) return all;
+    const q = glossarySearch.trim().toLowerCase();
+    return all.filter(
+      (t) =>
+        t.sourceTerm.toLowerCase().includes(q) ||
+        t.vietnameseTerm.toLowerCase().includes(q) ||
+        (t.abbreviation ?? '').toLowerCase().includes(q)
+    );
+  }, [segments, glossarySearch]);
+
+  const activeProviderLabel = useMemo(() => {
+    if (!settings) return 'Gemini 4 Live Translate';
+    if (settings.engineMode === 'live_direct') {
+      return settings.liveProvider === 'gemini'
+        ? 'Gemini 4 Live Translate'
+        : 'OpenAI Realtime 2.1';
+    }
+    return `${AI_PROVIDER_CATALOG[settings.translationProvider].name} (Chuyên gia)`;
+  }, [settings]);
+
+  const foreignLang: ForeignLanguageCode =
+    sourceLang !== 'vi' ? sourceLang : targetLang !== 'vi' ? targetLang : 'en';
+
+  const handleSwapDirection = () => {
+    const nextSrc = targetLang;
+    const nextDst = sourceLang;
+    setSourceLang(nextSrc);
+    setTargetLang(nextDst);
+    if (isLive && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'session.update_direction',
+          sourceLang: nextSrc,
+          targetLang: nextDst,
+        })
+      );
+      browserSttRef.current?.setLang(nextSrc);
+    }
+  };
+
+  const handleQuickForeignSelect = (lang: ForeignLanguageCode) => {
+    const nextSrc = sourceLang === 'vi' ? 'vi' : lang;
+    const nextDst = sourceLang === 'vi' ? lang : 'vi';
+    setSourceLang(nextSrc);
+    setTargetLang(nextDst);
+    if (isLive && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'session.update_direction',
+          sourceLang: nextSrc,
+          targetLang: nextDst,
+        })
+      );
+      browserSttRef.current?.setLang(nextSrc);
+    }
+  };
+
+  const stopSession = () => {
+    captureRef.current?.stop();
+    captureRef.current = null;
+    browserSttRef.current?.stop();
+    browserSttRef.current = null;
+    playerRef.current?.stopAll();
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'session.stop' }));
+      wsRef.current.close();
+    }
+    wsRef.current = null;
+    setIsLive(false);
+    setMicMuted(false);
+    setPartialText(null);
+    setWaveBars(new Array(18).fill(0.1));
+  };
+
+  const startSession = async (override?: {
+    mode?: 'cabin' | 'two_way';
+    src?: LanguageCode;
+    dst?: LanguageCode;
+    captureAudio?: boolean;
+  }) => {
+    if (isLive) stopSession();
+    setNotice(null);
+
+    const src = override?.src ?? sourceLang;
+    const dst = override?.dst ?? targetLang;
+    const sessionMode = override?.mode ?? (tab === 'twoway' ? 'two_way' : 'cabin');
+    const shouldCaptureAudio = override?.captureAudio !== false;
+
+    const ws = new WebSocket(resolveWsUrl());
+    wsRef.current = ws;
+
+    ws.onopen = async () => {
+      const clientApiKeys = getClientApiKeys();
+      ws.send(
+        JSON.stringify({
+          type: 'session.start',
+          mode: sessionMode,
+          sourceLang: src,
+          targetLang: dst,
+          engineMode: settings?.engineMode ?? 'live_direct',
+          liveProvider: settings?.liveProvider ?? 'gemini',
+          sttProvider: settings?.sttProvider ?? 'gemini',
+          translationProvider: settings?.translationProvider ?? 'gemini',
+          activeCategoryIds: enabledCategoryIds,
+          enableTts,
+          clientApiKeys,
+        })
+      );
+
+      setIsLive(true);
+      setElapsedSec(0);
+
+      if (!shouldCaptureAudio) return;
+
+      const useBrowserStt =
+        settings?.engineMode === 'expert_pipeline' &&
+        settings.sttProvider === 'browser' &&
+        audioSourceMode === 'microphone' &&
+        isBrowserSpeechSupported();
+
+      if (useBrowserStt) {
+        browserSttRef.current = startBrowserSpeechRecognition({
+          lang: src,
+          onInterim: (text) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'text.translate',
+                  text,
+                  sourceLang: src,
+                  targetLang: dst,
+                  isFinal: false,
+                })
+              );
+            }
+          },
+          onFinal: (text) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'text.translate',
+                  text,
+                  sourceLang: src,
+                  targetLang: dst,
+                  isFinal: true,
+                })
+              );
+            }
+          },
+          onError: (err) => setNotice({ level: 'warning', text: err }),
+        });
+      }
+
+      try {
+        const handle = await startPcmAudioCapture({
+          sourceMode: audioSourceMode,
+          deviceId: selectedDeviceId || undefined,
+          onPcmChunk: (pcm16Base64, sampleRate) => {
+            if (!useBrowserStt && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'audio.chunk', pcm16Base64, sampleRate }));
+            }
+          },
+          onLevels: setWaveBars,
+          onEnded: () => {
+            setNotice({
+              level: 'info',
+              text: 'Nguồn âm thanh đã dừng. Bấm "Bắt đầu phiên dịch" để kết nối lại.',
+            });
+            stopSession();
+          },
+        });
+        captureRef.current = handle;
+        // Refresh device labels after permission granted
+        void listAudioInputDevices().then(setDevices);
+      } catch (err) {
+        setNotice({
+          level: 'warning',
+          text:
+            err instanceof Error
+              ? `${err.message} (Bạn vẫn có thể nhập câu mẫu bên dưới để kiểm thử phiên dịch.)`
+              : 'Không thể mở micro — vẫn có thể nhập văn bản để kiểm thử dịch.',
+        });
+      }
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(String(event.data)) as WsServerMessage;
+        if (msg.type === 'session.ready') {
+          setSessionId(msg.sessionId);
+          setRoomCode(msg.roomCode);
+          if (msg.fallbackReason) {
+            setNotice({ level: 'warning', text: msg.fallbackReason });
+          } else {
+            setNotice({
+              level: 'info',
+              text: `Phiên dịch đã sẵn sàng · Phòng QR: ${msg.roomCode} · Đã nạp ${msg.glossaryCount} thuật ngữ Y khoa.`,
+            });
+          }
+        } else if (msg.type === 'transcript.partial') {
+          setPartialText({
+            sourceText: msg.sourceText,
+            translatedText: msg.translatedText,
+          });
+        } else if (msg.type === 'transcript.segment') {
+          setPartialText(null);
+          setSegments((prev) => [...prev, msg.segment]);
+          if (msg.segment.latencyMs) setLastLatencyMs(msg.segment.latencyMs);
+          if (enableTts && settings?.engineMode === 'expert_pipeline') {
+            playerRef.current?.speakText(
+              msg.segment.translatedText,
+              msg.segment.targetLang,
+              settings.ttsRate
+            );
+          }
+        } else if (msg.type === 'audio.output') {
+          if (enableTts) {
+            playerRef.current?.enqueuePcm24Base64(msg.pcm24Base64, msg.sampleRate);
+          }
+        } else if (msg.type === 'room.viewers') {
+          setViewerCount(msg.viewerCount);
+        } else if (msg.type === 'status') {
+          setNotice({ level: msg.level, text: msg.message });
+        }
+      } catch {
+        // ignore invalid json
+      }
+    };
+
+    ws.onerror = () => {
+      setNotice({
+        level: 'error',
+        text: 'Không kết nối được WebSocket máy chủ. Hãy kiểm tra lại trạng thái server.',
+      });
+      setIsLive(false);
+    };
+  };
+
+  const sendTextTurn = async (
+    text: string,
+    src: LanguageCode,
+    dst: LanguageCode,
+    speakerLabel?: string
+  ) => {
+    const clean = text.trim();
+    if (!clean) return;
+
+    if (!isLive || wsRef.current?.readyState !== WebSocket.OPEN) {
+      await startSession({ src, dst, captureAudio: false });
+      setTimeout(() => {
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'text.translate',
+              text: clean,
+              sourceLang: src,
+              targetLang: dst,
+              speakerLabel,
+              isFinal: true,
+            })
+          );
+        }
+      }, 450);
+      return;
+    }
+
+    wsRef.current.send(
+      JSON.stringify({
+        type: 'text.translate',
+        text: clean,
+        sourceLang: src,
+        targetLang: dst,
+        speakerLabel,
+        isFinal: true,
+      })
+    );
+  };
+
+  const handleQuickSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickInput.trim()) return;
+    void sendTextTurn(quickInput, sourceLang, targetLang);
+    setQuickInput('');
+  };
+
+  const handleTryMedicalSample = () => {
+    const sample = SAMPLE_MEDICAL_SENTENCES[sourceLang];
+    void sendTextTurn(sample, sourceLang, targetLang, 'Diễn giả mẫu');
+  };
+
+  const handleToggleMute = () => {
+    const next = !micMuted;
+    setMicMuted(next);
+    captureRef.current?.setMuted(next);
+  };
+
+  const handleToggleTts = () => {
+    const next = !enableTts;
+    setEnableTts(next);
+    if (!next) playerRef.current?.stopAll();
+  };
+
+  const activeTwoWayDirection: 'vi_to_foreign' | 'foreign_to_vi' =
+    sourceLang === 'vi' ? 'vi_to_foreign' : 'foreign_to_vi';
+
+  const handleStartTwoWaySide = (dir: 'vi_to_foreign' | 'foreign_to_vi') => {
+    const src: LanguageCode = dir === 'vi_to_foreign' ? 'vi' : foreignLang;
+    const dst: LanguageCode = dir === 'vi_to_foreign' ? foreignLang : 'vi';
+    setSourceLang(src);
+    setTargetLang(dst);
+    void startSession({ mode: 'two_way', src, dst, captureAudio: true });
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">
+            <Activity size={22} strokeWidth={2.5} />
+          </div>
+          <div>
+            <h1 className="brand-title">NCH-AgentTranslate</h1>
+            <p className="brand-subtitle">Hệ thống Phiên dịch AI Y tế Real-time</p>
+          </div>
+        </div>
+
+        <nav className="nav-tabs" aria-label="Điều hướng chính">
+          <button
+            id="nav-cabin"
+            type="button"
+            className={`nav-tab ${tab === 'cabin' ? 'nav-tab--active' : ''}`}
+            onClick={() => setTab('cabin')}
+          >
+            <Radio size={15} /> Phiên dịch Cabin
+          </button>
+          <button
+            id="nav-twoway"
+            type="button"
+            className={`nav-tab ${tab === 'twoway' ? 'nav-tab--active' : ''}`}
+            onClick={() => setTab('twoway')}
+          >
+            <MessageSquare size={15} /> Hội thoại 2 chiều
+          </button>
+          <button
+            id="nav-glossary"
+            type="button"
+            className={`nav-tab ${tab === 'glossary' ? 'nav-tab--active' : ''}`}
+            onClick={() => setTab('glossary')}
+          >
+            <BookOpen size={15} /> Từ điển Y khoa
+          </button>
+          <button
+            id="nav-history"
+            type="button"
+            className={`nav-tab ${tab === 'history' ? 'nav-tab--active' : ''}`}
+            onClick={() => setTab('history')}
+          >
+            <History size={15} /> Lịch sử & Biên bản
+          </button>
+        </nav>
+
+        <div className="topbar-right">
+          <button
+            id="btn-engine-badge"
+            type="button"
+            className="engine-badge"
+            onClick={() => setTab('settings')}
+            title="Nhấn để chuyển đổi giữa Gemini, OpenAI GPT, Claude, Grok"
+          >
+            <Sparkles size={14} />
+            {activeProviderLabel}
+          </button>
+
+          <span
+            className={`status-chip ${serverOnline ? '' : 'status-chip--offline'}`}
+            title="Trạng thái máy chủ trung tâm"
+          >
+            {serverOnline ? <Wifi size={13} /> : <WifiOff size={13} />}
+            {serverOnline
+              ? lastLatencyMs
+                ? `${lastLatencyMs}ms · Kết nối tốt`
+                : 'Máy chủ sẵn sàng'
+              : 'Mất kết nối server'}
+          </span>
+
+          <button
+            id="nav-settings"
+            type="button"
+            className="icon-btn"
+            title="Cài đặt AI & Hệ thống"
+            onClick={() => setTab('settings')}
+          >
+            <Settings size={17} />
+          </button>
+        </div>
+      </header>
+
+      <main className="main-container">
+        {notice && (
+          <div
+            className={`notice-banner ${
+              notice.level === 'warning'
+                ? 'notice-banner--warning'
+                : notice.level === 'error'
+                  ? 'notice-banner--error'
+                  : ''
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button type="button" className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setNotice(null)}>
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        {tab === 'cabin' && (
+          <>
+            <section className="control-card" aria-label="Bảng điều khiển phiên dịch">
+              <div className="lang-group">
+                <div className="lang-pair-box">
+                  <select
+                    id="select-source-lang"
+                    className="lang-select"
+                    value={sourceLang}
+                    onChange={(e) => {
+                      const val = e.target.value as LanguageCode;
+                      setSourceLang(val);
+                      if (val === targetLang) {
+                        setTargetLang(val === 'vi' ? 'en' : 'vi');
+                      }
+                    }}
+                  >
+                    {Object.values(LANGUAGES).map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.nativeName} ({l.shortCode})
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    id="btn-swap-lang"
+                    type="button"
+                    className="swap-btn"
+                    title="Đảo chiều ngôn ngữ dịch"
+                    onClick={handleSwapDirection}
+                  >
+                    <ArrowLeftRight size={15} />
+                  </button>
+
+                  <select
+                    id="select-target-lang"
+                    className="lang-select"
+                    value={targetLang}
+                    onChange={(e) => {
+                      const val = e.target.value as LanguageCode;
+                      setTargetLang(val);
+                      if (val === sourceLang) {
+                        setSourceLang(val === 'vi' ? 'en' : 'vi');
+                      }
+                    }}
+                  >
+                    {Object.values(LANGUAGES).map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.nativeName} ({l.shortCode})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="quick-lang-pills" aria-label="Chọn nhanh ngôn ngữ nước ngoài">
+                  {FOREIGN_LANGUAGES.map((code) => (
+                    <button
+                      key={code}
+                      id={`pill-lang-${code}`}
+                      type="button"
+                      className={`lang-pill ${foreignLang === code ? 'lang-pill--active' : ''}`}
+                      onClick={() => handleQuickForeignSelect(code)}
+                    >
+                      {LANGUAGES[code].shortCode}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="device-stack">
+                <div className="input-pill-row">
+                  <Mic size={15} color="#0f766e" />
+                  <select
+                    id="select-audio-device"
+                    value={selectedDeviceId}
+                    disabled={audioSourceMode === 'system_audio'}
+                    onChange={(e) => setSelectedDeviceId(e.target.value)}
+                  >
+                    <option value="">Micro / Bàn Mixer hội trường (Mặc định)</option>
+                    {devices.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    id="btn-toggle-system-audio"
+                    type="button"
+                    className={`system-audio-btn ${
+                      audioSourceMode === 'system_audio' ? 'system-audio-btn--active' : ''
+                    }`}
+                    title="Thu âm trực tiếp từ cuộc họp Zoom, MS Teams hoặc Google Meet"
+                    onClick={() =>
+                      setAudioSourceMode((m) =>
+                        m === 'microphone' ? 'system_audio' : 'microphone'
+                      )
+                    }
+                  >
+                    <Monitor size={13} />
+                    {audioSourceMode === 'system_audio' ? 'Đang chọn Zoom/Teams' : 'Zoom / Teams'}
+                  </button>
+                </div>
+
+                <div
+                  className="input-pill-row"
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setTab('glossary')}
+                  title="Nhấn để bật/tắt chuyên khoa hoặc nhập file Excel từ điển"
+                >
+                  <BookOpen size={15} color="#0f766e" />
+                  <span style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>
+                    Nhi khoa & Hồi sức ({enabledTermCount} thuật ngữ đang áp dụng)
+                  </span>
+                </div>
+              </div>
+
+              <div className="live-actions-group">
+                {isLive ? (
+                  <button
+                    id="btn-stop-live"
+                    type="button"
+                    className="btn-primary-live btn-primary-live--stop"
+                    onClick={stopSession}
+                  >
+                    <span className="live-dot" />
+                    <Square size={14} /> Dừng phiên dịch
+                  </button>
+                ) : (
+                  <button
+                    id="btn-start-live"
+                    type="button"
+                    className="btn-primary-live"
+                    onClick={() => void startSession({ mode: 'cabin', captureAudio: true })}
+                  >
+                    <Mic size={16} /> Bắt đầu phiên dịch
+                  </button>
+                )}
+
+                <div className={`waveform ${isLive ? '' : 'waveform--idle'}`} aria-hidden="true">
+                  {waveBars.map((level, idx) => (
+                    <span
+                      key={idx}
+                      className="waveform-bar"
+                      style={{ height: `${Math.round(level * 28)}px` }}
+                    />
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={micMuted ? 'Bật lại Micro' : 'Tạm tắt Micro'}
+                  onClick={handleToggleMute}
+                  disabled={!isLive}
+                >
+                  {micMuted ? <MicOff size={16} color="#dc2626" /> : <Mic size={16} />}
+                </button>
+
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--ink-secondary)', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={autoScroll}
+                    onChange={(e) => setAutoScroll(e.target.checked)}
+                  />
+                  Tự động cuộn
+                </label>
+              </div>
+            </section>
+
+            <section className="stage-grid" aria-label="Khung phiên dịch song ngữ">
+              {/* Left: Source Language */}
+              <div className="transcript-panel">
+                <div className="panel-header panel-header--source">
+                  <span>
+                    Ngôn ngữ gốc ({LANGUAGES[sourceLang].nativeName})
+                  </span>
+                  <span className="panel-timer">{formatDuration(elapsedSec)}</span>
+                </div>
+                <div ref={sourceScrollRef} className="transcript-body">
+                  {segments.length === 0 && !partialText ? (
+                    <div className="transcript-empty">
+                      <Mic size={28} color="#94a3b8" />
+                      <h3>Chưa có tín hiệu giọng nói</h3>
+                      <p>
+                        Nhấn <strong>"Bắt đầu phiên dịch"</strong> để thu âm từ Micro / Bàn Mixer / Zoom, hoặc bấm <strong>"Dịch câu y khoa mẫu"</strong> bên dưới để xem thử ngay.
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      {segments.map((seg) => (
+                        <article key={seg.id} className="segment-item">
+                          <p className="segment-source-text">
+                            {renderHighlightedMedicalText(
+                              seg.sourceText,
+                              seg.matchedTerms,
+                              'source',
+                              (t) => setSelectedTermId(t.termId)
+                            )}
+                          </p>
+                          <div className="segment-meta">
+                            <span>{new Date(seg.timestampMs).toTimeString().slice(0, 8)}</span>
+                            <span className="segment-live-pill">Live</span>
+                            {seg.speakerLabel && (
+                              <span className="segment-speaker-badge">{seg.speakerLabel}</span>
+                            )}
+                          </div>
+                        </article>
+                      ))}
+                      {partialText?.sourceText && (
+                        <article className="segment-item segment-partial">
+                          <p className="segment-source-text">{partialText.sourceText}</p>
+                        </article>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Center: Translated Vietnamese (Larger High-Readability Text) */}
+              <div className="transcript-panel">
+                <div className="panel-header panel-header--target">
+                  <span>Bản dịch {LANGUAGES[targetLang].nameVi}</span>
+                  <span className="panel-timer">
+                    {segments.length} đoạn · {settings?.fontSizePx ?? 26}px
+                  </span>
+                </div>
+                <div ref={targetScrollRef} className="transcript-body">
+                  {segments.length === 0 && !partialText ? (
+                    <div className="transcript-empty">
+                      <Sparkles size={28} color="#0d9488" />
+                      <h3>Bản dịch Y khoa sẽ hiển thị tại đây</h3>
+                      <p>
+                        Thuật ngữ thuộc bộ từ điển <strong>Nhi khoa & Hồi sức</strong> sẽ được tự động ưu tiên dịch chuẩn và tô sáng để bác sĩ dễ theo dõi.
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      {segments.map((seg) => (
+                        <article key={seg.id} className="segment-item">
+                          <p
+                            className="segment-target-text"
+                            style={{ fontSize: `${settings?.fontSizePx ?? 26}px` }}
+                          >
+                            {renderHighlightedMedicalText(
+                              seg.translatedText,
+                              seg.matchedTerms,
+                              'target',
+                              (t) => setSelectedTermId(t.termId)
+                            )}
+                          </p>
+                          {seg.matchedTerms.length > 0 && (
+                            <div className="term-chip-row">
+                              {seg.matchedTerms.map((m) => (
+                                <span
+                                  key={m.termId}
+                                  className="term-chip"
+                                  style={{ cursor: 'pointer' }}
+                                  onClick={() => setSelectedTermId(m.termId)}
+                                >
+                                  {m.abbreviation || m.sourceTerm} → {m.vietnameseTerm}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </article>
+                      ))}
+                      {partialText?.translatedText && (
+                        <article className="segment-item segment-partial">
+                          <p
+                            className="segment-target-text"
+                            style={{ fontSize: `${settings?.fontSizePx ?? 26}px` }}
+                          >
+                            {partialText.translatedText}
+                          </p>
+                        </article>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Right: Live Detected Medical Glossary Sidebar */}
+              <aside className="glossary-sidebar" aria-label="Thuật ngữ Y khoa đang áp dụng">
+                <div className="panel-header panel-header--glossary">
+                  <span>Từ điển Y khoa đang áp dụng</span>
+                  <span className="term-chip">{detectedTerms.length} phát hiện</span>
+                </div>
+                <div className="sidebar-search">
+                  <div className="search-input-wrap">
+                    <Search size={14} color="#64748b" />
+                    <input
+                      placeholder="Lọc thuật ngữ đã xuất hiện..."
+                      value={glossarySearch}
+                      onChange={(e) => setGlossarySearch(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="glossary-card-list">
+                  {detectedTerms.length === 0 ? (
+                    <div style={{ padding: '18px 8px', fontSize: 13, color: 'var(--ink-muted)', lineHeight: 1.55 }}>
+                      Khi diễn giả nhắc tới các thuật ngữ Y khoa trong bộ từ điển ({enabledTermCount} từ đang bật), thẻ giải nghĩa nhanh sẽ xuất hiện tự động tại đây.
+                    </div>
+                  ) : (
+                    detectedTerms.map((term) => (
+                      <div
+                        key={term.termId}
+                        className={`glossary-hit-card ${
+                          selectedTermId === term.termId ? 'glossary-hit-card--selected' : ''
+                        }`}
+                        onClick={() => setSelectedTermId(term.termId)}
+                      >
+                        <p className="glossary-hit-source">
+                          {term.sourceTerm}
+                          {term.abbreviation ? ` (${term.abbreviation})` : ''}
+                        </p>
+                        <p className="glossary-hit-target">→ {term.vietnameseTerm}</p>
+                        {term.notes && <p className="glossary-hit-note">{term.notes}</p>}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </aside>
+            </section>
+
+            {/* Quick text input & instant medical conference demo */}
+            <form className="quick-input-bar" onSubmit={handleQuickSubmit}>
+              <input
+                id="input-quick-translate"
+                className="quick-input-field"
+                value={quickInput}
+                onChange={(e) => setQuickInput(e.target.value)}
+                placeholder={`Nhập nhanh câu bằng ${LANGUAGES[sourceLang].nameVi} để dịch thử ngay (hoặc nói vào Micro phía trên)...`}
+              />
+              <button id="btn-quick-send" type="submit" className="btn btn--primary btn--sm">
+                <Send size={14} /> Dịch ngay
+              </button>
+              <button
+                id="btn-try-sample"
+                type="button"
+                className="btn btn--sm"
+                onClick={handleTryMedicalSample}
+              >
+                <Sparkles size={14} /> Dịch câu y khoa mẫu ({LANGUAGES[sourceLang].shortCode})
+              </button>
+            </form>
+
+            <footer className="bottom-bar">
+              <div className="bottom-meta">
+                <span>
+                  Trạng thái: <strong>{isLive ? 'Đang phiên dịch trực tiếp' : 'Sẵn sàng'}</strong>
+                </span>
+                {lastLatencyMs && <span>• Độ trễ: {(lastLatencyMs / 1000).toFixed(2)}s</span>}
+                {roomCode && <span>• Phòng QR: <strong>{roomCode}</strong> ({viewerCount} người xem)</span>}
+              </div>
+
+              <div className="bottom-actions">
+                <button
+                  id="btn-open-led"
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowLed(true)}
+                >
+                  <Maximize2 size={15} /> Phóng to màn hình chiếu LED
+                </button>
+
+                <button
+                  id="btn-open-qr"
+                  type="button"
+                  className="btn"
+                  disabled={!roomCode}
+                  title={
+                    roomCode
+                      ? 'Mở mã QR cho đại biểu hội trường quét xem trên điện thoại'
+                      : 'Hãy bấm "Bắt đầu phiên dịch" để tạo mã phòng QR hội trường'
+                  }
+                  onClick={() => setShowQrModal(true)}
+                >
+                  <QrCode size={15} /> Mã QR Hội trường
+                </button>
+
+                <button
+                  id="btn-toggle-tts"
+                  type="button"
+                  className={`btn ${enableTts ? 'btn--active-toggle' : ''}`}
+                  onClick={handleToggleTts}
+                >
+                  {enableTts ? <Volume2 size={15} /> : <VolumeX size={15} />}
+                  Đọc giọng nói ({enableTts ? 'Bật' : 'Tắt'})
+                </button>
+
+                {sessionId ? (
+                  <a
+                    id="btn-download-current-docx"
+                    className="btn"
+                    href={api.sessionExportUrl(sessionId, 'docx')}
+                    download
+                  >
+                    <Download size={15} /> Xuất biên bản Word
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setTab('history')}
+                  >
+                    <Download size={15} /> Xuất biên bản Word/PDF
+                  </button>
+                )}
+              </div>
+            </footer>
+          </>
+        )}
+
+        {tab === 'twoway' && (
+          <TwoWayView
+            foreignLang={foreignLang}
+            onChangeForeignLang={handleQuickForeignSelect}
+            isLive={isLive}
+            activeDirection={activeTwoWayDirection}
+            onStartSide={handleStartTwoWaySide}
+            onStop={stopSession}
+            onSendManualTurn={(txt, src, dst, label) => void sendTextTurn(txt, src, dst, label)}
+            segments={segments}
+            partialText={partialText}
+            onSpeakText={(txt, lang) => playerRef.current?.speakText(txt, lang, settings?.ttsRate ?? 1)}
+            onSelectTerm={(t) => setSelectedTermId(t.termId)}
+          />
+        )}
+
+        {tab === 'glossary' && (
+          <GlossaryView categories={categories} onChanged={() => void loadInitialData()} />
+        )}
+
+        {tab === 'history' && <HistoryView settings={settings} />}
+
+        {tab === 'settings' && settings && (
+          <SettingsView settings={settings} onUpdated={setSettings} />
+        )}
+      </main>
+
+      {showLed && (
+        <LedProjectionOverlay
+          sourceLang={sourceLang}
+          targetLang={targetLang}
+          segments={segments}
+          partialText={partialText}
+          roomCode={roomCode}
+          initialTheme={settings?.ledTheme ?? 'dark'}
+          onOpenQr={() => setShowQrModal(true)}
+          onClose={() => setShowLed(false)}
+        />
+      )}
+
+      {showQrModal && roomCode && (
+        <QrRoomModal
+          roomCode={roomCode}
+          viewerCount={viewerCount}
+          onClose={() => setShowQrModal(false)}
+        />
+      )}
+    </div>
+  );
+};
