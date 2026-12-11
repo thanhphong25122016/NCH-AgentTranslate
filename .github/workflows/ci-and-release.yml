@@ -53,11 +53,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: npm install
       - run: npm run build -w @nch/shared && npm run build -w @nch/web
-      - name: Install Tauri CLI & build installer
+      - name: Generate Tauri icons & build installer
         working-directory: apps/desktop
+        shell: bash
+        env:
+          TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: |
+          set -o pipefail
           npm install
-          npx tauri build
+          npx tauri icon src-tauri/icons/icon.png
+          if ! npx tauri build 2>&1 | tee tauri-build.log; then
+            ERR=$(tail -n 30 tauri-build.log | tr '\n' ' ' | sed 's/%/%25/g')
+            echo "::error::Tauri build failed: ${ERR}"
+            exit 1
+          fi
       - name: Upload Desktop Installer Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -79,6 +88,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - uses: android-actions/setup-android@v3
       - run: npm install
       - run: npm run build -w @nch/shared && npm run build -w @nch/web
       - name: Initialize Capacitor Android & configure microphone permissions
@@ -90,16 +100,22 @@ jobs:
           p = "android/app/src/main/AndroidManifest.xml"
           s = open(p).read()
           perms = """    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-              <uses-permission android:name="android.permission.INTERNET" />"""
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />"""
           if "RECORD_AUDIO" not in s:
               s = s.replace("<application", perms + "\n    <application", 1)
               open(p, "w").write(s)
           '
           npx cap sync android
-      - name: Compile Android Debug APK
+      - name: Accept Android SDK licenses & compile Debug APK
         working-directory: apps/mobile/android
-        run: ./gradlew assembleDebug
+        run: |
+          set -o pipefail
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          if ! ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle-build.log; then
+            ERR=$(tail -n 40 gradle-build.log | tr '\n' ' ' | sed 's/%/%25/g')
+            echo "::error::Gradle build failed: ${ERR}"
+            exit 1
+          fi
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
