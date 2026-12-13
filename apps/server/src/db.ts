@@ -6,6 +6,9 @@ import {
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
   type AIProviderId,
+  type ApiKeyHealthStatus,
+  type ApiKeyPoolOverview,
+  type ApiKeyScope,
   type AppSettings,
   type AuthSessionResponse,
   type ConferenceSession,
@@ -15,8 +18,10 @@ import {
   type GlossaryContribution,
   type GlossaryTerm,
   type LanguageCode,
+  type ManagedApiKey,
   type MatchedGlossaryTerm,
   type ProviderConfigStatus,
+  type ProviderPoolCount,
   type SessionMode,
   type TranscriptSegment,
   type UserAccount,
@@ -33,6 +38,39 @@ import {
 
 export const DEFAULT_ADMIN_USERNAME = 'admin';
 export const DEFAULT_ADMIN_PASSWORD = 'Admin@NCH2026';
+
+export interface DecryptedKeyCandidate {
+  id: string;
+  scope: ApiKeyScope;
+  label: string;
+  provider: AIProviderId;
+  apiKey: string;
+  model: string;
+  liveModel?: string;
+  sttModel?: string;
+  baseUrl?: string;
+  status: ApiKeyHealthStatus;
+  inCooldown: boolean;
+}
+
+interface DbApiKeyRow {
+  id: string;
+  scope: string;
+  owner_user_id: string | null;
+  provider: string;
+  label: string;
+  encrypted_key: string;
+  model: string | null;
+  base_url: string | null;
+  enabled: number;
+  priority: number;
+  status: string;
+  cooldown_until: string | null;
+  last_error: string | null;
+  last_used_at: string | null;
+  usage_count: number;
+  created_at: string;
+}
 
 interface StoredProviderSecret {
   encryptedKey?: string;
@@ -251,6 +289,29 @@ export class TranslateDatabase {
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS api_keys (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        owner_user_id TEXT,
+        provider TEXT NOT NULL,
+        label TEXT NOT NULL,
+        encrypted_key TEXT NOT NULL,
+        model TEXT,
+        base_url TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        priority INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        cooldown_until TEXT,
+        last_error TEXT,
+        last_used_at TEXT,
+        usage_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_api_keys_lookup
+        ON api_keys(scope, owner_user_id, provider, enabled, priority);
     `);
 
     // Safe forward migration for existing databases created prior to RBAC update
@@ -337,6 +398,33 @@ export class TranslateDatabase {
         }
       }
       this.saveSettingsDoc(doc);
+    }
+
+    // Migrate any legacy single server key in kv_settings into the multi-key admin pool
+    const currentSettings = this.loadSettingsDoc();
+    for (const id of Object.keys(AI_PROVIDER_CATALOG) as AIProviderId[]) {
+      const enc = currentSettings.providers[id]?.encryptedKey;
+      if (!enc) continue;
+      const existingCount = this.db
+        .prepare("SELECT COUNT(*) as c FROM api_keys WHERE scope = 'admin' AND provider = ?")
+        .get(id) as { c: number };
+      if (existingCount.c === 0) {
+        this.db
+          .prepare(
+            `INSERT INTO api_keys
+             (id, scope, owner_user_id, provider, label, encrypted_key, model, base_url, enabled, priority, status, usage_count, created_at)
+             VALUES (?, 'admin', NULL, ?, ?, ?, ?, ?, 1, 0, 'active', 0, ?)`
+          )
+          .run(
+            crypto.randomUUID(),
+            id,
+            `${AI_PROVIDER_CATALOG[id].name} Quản trị #1`,
+            enc,
+            currentSettings.providers[id].model || null,
+            currentSettings.providers[id].baseUrl || null,
+            now
+          );
+      }
     }
   }
 
@@ -603,28 +691,501 @@ export class TranslateDatabase {
       .run(JSON.stringify(doc), now);
   }
 
-  getPublicSettings(): AppSettings {
+  private resetExpiredCooldowns(): void {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE api_keys
+         SET status = 'active', cooldown_until = NULL
+         WHERE status = 'cooldown' AND cooldown_until IS NOT NULL AND cooldown_until <= ?`
+      )
+      .run(nowIso);
+  }
+
+  private mapApiKeyRow(r: DbApiKeyRow, includeMasked: boolean): ManagedApiKey {
+    let maskedKey = '';
+    if (includeMasked && r.encrypted_key) {
+      try {
+        const raw = decryptSecret(r.encrypted_key, this.masterKey);
+        maskedKey = raw ? maskSecret(raw) : '';
+      } catch {
+        maskedKey = '••••••••';
+      }
+    }
+    const nowIso = new Date().toISOString();
+    const effectiveStatus: ApiKeyHealthStatus =
+      r.status === 'cooldown' && r.cooldown_until && r.cooldown_until <= nowIso
+        ? 'active'
+        : (r.status as ApiKeyHealthStatus);
+
+    return {
+      id: r.id,
+      scope: r.scope as ApiKeyScope,
+      ownerUserId: r.owner_user_id ?? undefined,
+      provider: r.provider as AIProviderId,
+      label: r.label,
+      maskedKey,
+      model: r.model ?? undefined,
+      baseUrl: r.base_url ?? undefined,
+      enabled: Boolean(r.enabled),
+      priority: r.priority,
+      status: effectiveStatus,
+      cooldownUntil: effectiveStatus === 'cooldown' ? (r.cooldown_until ?? undefined) : undefined,
+      lastError: r.last_error ?? undefined,
+      lastUsedAt: r.last_used_at ?? undefined,
+      usageCount: Number(r.usage_count ?? 0),
+      createdAt: r.created_at,
+    };
+  }
+
+  listApiKeysForUser(user: UserAccount): ApiKeyPoolOverview {
+    this.resetExpiredCooldowns();
+
+    const adminRows = this.db
+      .prepare(
+        `SELECT * FROM api_keys
+         WHERE scope = 'admin'
+         ORDER BY provider ASC, priority ASC, created_at ASC`
+      )
+      .all() as unknown as DbApiKeyRow[];
+
+    const userRows = this.db
+      .prepare(
+        `SELECT * FROM api_keys
+         WHERE scope = 'user' AND owner_user_id = ?
+         ORDER BY provider ASC, priority ASC, created_at ASC`
+      )
+      .all(user.id) as unknown as DbApiKeyRow[];
+
+    const adminProviderCounts = {} as Record<AIProviderId, ProviderPoolCount>;
+    const effectiveSourceByProvider = {} as Record<AIProviderId, 'user' | 'admin' | 'none'>;
+
+    for (const pid of Object.keys(AI_PROVIDER_CATALOG) as AIProviderId[]) {
+      const pAdmin = adminRows.filter((r) => r.provider === pid && Boolean(r.enabled));
+      const pUser = userRows.filter((r) => r.provider === pid && Boolean(r.enabled));
+      const activeAdmin = pAdmin.filter((r) => r.status === 'active').length;
+      const cooldownAdmin = pAdmin.filter((r) => r.status === 'cooldown').length;
+
+      adminProviderCounts[pid] = {
+        total: pAdmin.length,
+        active: activeAdmin,
+        cooldown: cooldownAdmin,
+      };
+
+      if (pUser.length > 0) {
+        effectiveSourceByProvider[pid] = 'user';
+      } else if (pAdmin.length > 0) {
+        effectiveSourceByProvider[pid] = 'admin';
+      } else {
+        effectiveSourceByProvider[pid] = 'none';
+      }
+    }
+
+    // Security guarantee: NEVER expose adminKeys (not even maskedKey) to non-admin accounts!
+    const adminKeys =
+      user.role === 'admin' ? adminRows.map((r) => this.mapApiKeyRow(r, true)) : [];
+    const userKeys = userRows.map((r) => this.mapApiKeyRow(r, true));
+
+    return {
+      adminKeys,
+      adminProviderCounts,
+      userKeys,
+      effectiveSourceByProvider,
+    };
+  }
+
+  addApiKey(input: {
+    scope: ApiKeyScope;
+    ownerUserId?: string;
+    provider: AIProviderId;
+    label?: string;
+    apiKey: string;
+    model?: string;
+    baseUrl?: string;
+  }): ManagedApiKey {
+    if (!AI_PROVIDER_CATALOG[input.provider]) {
+      throw new Error('Nhà cung cấp AI không hợp lệ.');
+    }
+    const cleanKey = input.apiKey.trim();
+    if (!cleanKey && input.provider !== 'custom') {
+      throw new Error('Vui lòng nhập API Key hợp lệ.');
+    }
+    if (input.scope === 'user' && !input.ownerUserId) {
+      throw new Error('Thiếu thông tin người dùng sở hữu API Key.');
+    }
+
+    const maxRow =
+      input.scope === 'admin'
+        ? (this.db
+            .prepare(
+              `SELECT COALESCE(MAX(priority), -1) as m, COUNT(*) as c
+               FROM api_keys WHERE scope = 'admin' AND provider = ?`
+            )
+            .get(input.provider) as { m: number; c: number })
+        : (this.db
+            .prepare(
+              `SELECT COALESCE(MAX(priority), -1) as m, COUNT(*) as c
+               FROM api_keys WHERE scope = 'user' AND owner_user_id = ? AND provider = ?`
+            )
+            .get(input.ownerUserId!, input.provider) as { m: number; c: number });
+
+    const nextPriority = Number(maxRow.m) + 1;
+    const nextNum = Number(maxRow.c) + 1;
+    const defaultLabel =
+      input.scope === 'admin'
+        ? `${AI_PROVIDER_CATALOG[input.provider].name} Quản trị #${nextNum}`
+        : `${AI_PROVIDER_CATALOG[input.provider].name} Cá nhân #${nextNum}`;
+    const label = input.label?.trim() || defaultLabel;
+    const encryptedKey = cleanKey ? encryptSecret(cleanKey, this.masterKey) : '';
+    const model =
+      input.model?.trim()
+        ? input.provider === 'gemini'
+          ? normalizeGeminiModel(input.model)
+          : input.model.trim()
+        : null;
+    const baseUrl = input.baseUrl?.trim() || null;
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO api_keys
+         (id, scope, owner_user_id, provider, label, encrypted_key, model, base_url, enabled, priority, status, usage_count, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'active', 0, ?)`
+      )
+      .run(
+        id,
+        input.scope,
+        input.scope === 'user' ? input.ownerUserId! : null,
+        input.provider,
+        label,
+        encryptedKey,
+        model,
+        baseUrl,
+        nextPriority,
+        now
+      );
+
+    const row = this.db
+      .prepare('SELECT * FROM api_keys WHERE id = ?')
+      .get(id) as unknown as DbApiKeyRow;
+    return this.mapApiKeyRow(row, true);
+  }
+
+  private assertKeyOwnership(row: DbApiKeyRow, actor: UserAccount): void {
+    if (row.scope === 'admin') {
+      if (actor.role !== 'admin') {
+        throw new Error('Chỉ Quản trị viên mới có quyền thao tác trên API Quản trị mặc định.');
+      }
+      return;
+    }
+    if (row.owner_user_id !== actor.id) {
+      throw new Error('Bạn không có quyền thao tác trên API Key cá nhân của người dùng khác.');
+    }
+  }
+
+  updateApiKey(
+    id: string,
+    actor: UserAccount,
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      model?: string | null;
+      baseUrl?: string | null;
+      priority?: number;
+      resetStatus?: boolean;
+    }
+  ): ManagedApiKey | null {
+    const existing = this.db
+      .prepare('SELECT * FROM api_keys WHERE id = ?')
+      .get(id) as unknown as DbApiKeyRow | undefined;
+    if (!existing) return null;
+    this.assertKeyOwnership(existing, actor);
+
+    const nextLabel = patch.label?.trim() || existing.label;
+    const nextEnabled =
+      typeof patch.enabled === 'boolean' ? (patch.enabled ? 1 : 0) : existing.enabled;
+    const nextPriority = typeof patch.priority === 'number' ? patch.priority : existing.priority;
+    let nextModel = existing.model;
+    if (patch.model !== undefined) {
+      const clean = (patch.model ?? '').trim();
+      nextModel = clean
+        ? existing.provider === 'gemini'
+          ? normalizeGeminiModel(clean)
+          : clean
+        : null;
+    }
+    const nextBaseUrl =
+      patch.baseUrl !== undefined ? (patch.baseUrl?.trim() || null) : existing.base_url;
+
+    if (patch.resetStatus) {
+      this.db
+        .prepare(
+          `UPDATE api_keys
+           SET label = ?, enabled = ?, priority = ?, model = ?, base_url = ?,
+               status = 'active', cooldown_until = NULL, last_error = NULL
+           WHERE id = ?`
+        )
+        .run(nextLabel, nextEnabled, nextPriority, nextModel, nextBaseUrl, id);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE api_keys
+           SET label = ?, enabled = ?, priority = ?, model = ?, base_url = ?
+           WHERE id = ?`
+        )
+        .run(nextLabel, nextEnabled, nextPriority, nextModel, nextBaseUrl, id);
+    }
+
+    const updated = this.db
+      .prepare('SELECT * FROM api_keys WHERE id = ?')
+      .get(id) as unknown as DbApiKeyRow;
+    return this.mapApiKeyRow(updated, true);
+  }
+
+  deleteApiKey(id: string, actor: UserAccount): boolean {
+    const existing = this.db
+      .prepare('SELECT * FROM api_keys WHERE id = ?')
+      .get(id) as unknown as DbApiKeyRow | undefined;
+    if (!existing) return false;
+    this.assertKeyOwnership(existing, actor);
+    const res = this.db.prepare('DELETE FROM api_keys WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+
+  getDecryptedKeyById(id: string, actor: UserAccount): DecryptedKeyCandidate | null {
+    this.resetExpiredCooldowns();
+    const row = this.db
+      .prepare('SELECT * FROM api_keys WHERE id = ?')
+      .get(id) as unknown as DbApiKeyRow | undefined;
+    if (!row) return null;
+    this.assertKeyOwnership(row, actor);
+
     const doc = this.loadSettingsDoc();
-    const providers = {} as Record<AIProviderId, ProviderConfigStatus>;
-    for (const id of Object.keys(AI_PROVIDER_CATALOG) as AIProviderId[]) {
-      const p = doc.providers[id];
-      let maskedKey: string | undefined;
-      let hasServerKey = false;
-      if (p.encryptedKey) {
+    const provider = row.provider as AIProviderId;
+    const pDoc = doc.providers[provider];
+    let apiKey = '';
+    if (row.encrypted_key) {
+      try {
+        apiKey = decryptSecret(row.encrypted_key, this.masterKey).trim();
+      } catch {
+        apiKey = '';
+      }
+    }
+    const model =
+      provider === 'gemini'
+        ? normalizeGeminiModel(row.model || pDoc.model)
+        : (row.model || pDoc.model);
+
+    return {
+      id: row.id,
+      scope: row.scope as ApiKeyScope,
+      label: row.label,
+      provider,
+      apiKey,
+      model,
+      liveModel: pDoc.liveModel,
+      sttModel: pDoc.sttModel,
+      baseUrl: row.base_url || pDoc.baseUrl,
+      status: row.status as ApiKeyHealthStatus,
+      inCooldown: row.status === 'cooldown',
+    };
+  }
+
+  /**
+   * Builds the ordered failover candidate pool for an authenticated user:
+   * 1. User's active supplementary keys (priority order)
+   * 2. Admin's active default keys (priority order)
+   * 3. User's cooldown keys (earliest cooldown first, as last resort)
+   * 4. Admin's cooldown keys (earliest cooldown first, as last resort)
+   * Unauthenticated callers NEVER receive any keys.
+   */
+  getDecryptedKeyCandidates(
+    provider: AIProviderId,
+    user: UserAccount | null,
+    overrides?: { model?: string; baseUrl?: string }
+  ): DecryptedKeyCandidate[] {
+    if (!user) return [];
+    this.resetExpiredCooldowns();
+
+    const doc = this.loadSettingsDoc();
+    const pDoc = doc.providers[provider];
+
+    const userRows = this.db
+      .prepare(
+        `SELECT * FROM api_keys
+         WHERE scope = 'user' AND owner_user_id = ? AND provider = ? AND enabled = 1
+         ORDER BY priority ASC, created_at ASC`
+      )
+      .all(user.id, provider) as unknown as DbApiKeyRow[];
+
+    const adminRows = this.db
+      .prepare(
+        `SELECT * FROM api_keys
+         WHERE scope = 'admin' AND provider = ? AND enabled = 1
+         ORDER BY priority ASC, created_at ASC`
+      )
+      .all(provider) as unknown as DbApiKeyRow[];
+
+    const toCandidate = (row: DbApiKeyRow): DecryptedKeyCandidate | null => {
+      let apiKey = '';
+      if (row.encrypted_key) {
         try {
-          const decrypted = decryptSecret(p.encryptedKey, this.masterKey);
-          if (decrypted.trim()) {
-            hasServerKey = true;
-            maskedKey = maskSecret(decrypted);
-          }
+          apiKey = decryptSecret(row.encrypted_key, this.masterKey).trim();
         } catch {
-          hasServerKey = false;
+          apiKey = '';
         }
       }
+      if (!apiKey && provider !== 'custom') return null;
+
+      const rawModel = overrides?.model?.trim() || row.model || pDoc.model;
+      return {
+        id: row.id,
+        scope: row.scope as ApiKeyScope,
+        label: row.label,
+        provider,
+        apiKey,
+        model: provider === 'gemini' ? normalizeGeminiModel(rawModel) : rawModel,
+        liveModel: pDoc.liveModel,
+        sttModel: pDoc.sttModel,
+        baseUrl: overrides?.baseUrl?.trim() || row.base_url || pDoc.baseUrl,
+        status: row.status as ApiKeyHealthStatus,
+        inCooldown: row.status === 'cooldown',
+      };
+    };
+
+    const userActive = userRows
+      .filter((r) => r.status === 'active')
+      .map(toCandidate)
+      .filter((c): c is DecryptedKeyCandidate => c !== null);
+    const adminActive = adminRows
+      .filter((r) => r.status === 'active')
+      .map(toCandidate)
+      .filter((c): c is DecryptedKeyCandidate => c !== null);
+    const userCooldown = userRows
+      .filter((r) => r.status === 'cooldown')
+      .sort((a, b) => (a.cooldown_until ?? '').localeCompare(b.cooldown_until ?? ''))
+      .map(toCandidate)
+      .filter((c): c is DecryptedKeyCandidate => c !== null);
+    const adminCooldown = adminRows
+      .filter((r) => r.status === 'cooldown')
+      .sort((a, b) => (a.cooldown_until ?? '').localeCompare(b.cooldown_until ?? ''))
+      .map(toCandidate)
+      .filter((c): c is DecryptedKeyCandidate => c !== null);
+
+    const ordered = [...userActive, ...adminActive, ...userCooldown, ...adminCooldown];
+
+    // Custom OpenAI-compatible servers (e.g., hospital Ollama/vLLM) may not need an API key
+    if (ordered.length === 0 && provider === 'custom') {
+      return [
+        {
+          id: '',
+          scope: 'admin',
+          label: 'Máy chủ AI nội bộ (Custom)',
+          provider: 'custom',
+          apiKey: '',
+          model: overrides?.model?.trim() || pDoc.model,
+          baseUrl: overrides?.baseUrl?.trim() || pDoc.baseUrl,
+          status: 'active',
+          inCooldown: false,
+        },
+      ];
+    }
+
+    return ordered;
+  }
+
+  markApiKeySuccess(id: string): void {
+    if (!id) return;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE api_keys
+         SET status = 'active', cooldown_until = NULL, last_error = NULL,
+             last_used_at = ?, usage_count = usage_count + 1
+         WHERE id = ?`
+      )
+      .run(now, id);
+  }
+
+  markApiKeyFailure(
+    id: string,
+    errorMessage: string,
+    kind: 'cooldown' | 'error',
+    cooldownMinutes = 15
+  ): void {
+    if (!id) return;
+    const cooldownUntil =
+      kind === 'cooldown'
+        ? new Date(Date.now() + cooldownMinutes * 60 * 1000).toISOString()
+        : null;
+    this.db
+      .prepare(
+        `UPDATE api_keys
+         SET status = ?, cooldown_until = ?, last_error = ?
+         WHERE id = ?`
+      )
+      .run(kind, cooldownUntil, errorMessage.slice(0, 260), id);
+  }
+
+  getPublicSettings(viewer?: UserAccount | null): AppSettings {
+    this.resetExpiredCooldowns();
+    const doc = this.loadSettingsDoc();
+    const providers = {} as Record<AIProviderId, ProviderConfigStatus>;
+    const isAdmin = viewer?.role === 'admin';
+    const isLoggedIn = Boolean(viewer);
+
+    const adminRows = isLoggedIn
+      ? (this.db
+          .prepare(
+            `SELECT * FROM api_keys
+             WHERE scope = 'admin' AND enabled = 1
+             ORDER BY priority ASC, created_at ASC`
+          )
+          .all() as unknown as DbApiKeyRow[])
+      : [];
+
+    const userRows = viewer
+      ? (this.db
+          .prepare(
+            `SELECT * FROM api_keys
+             WHERE scope = 'user' AND owner_user_id = ? AND enabled = 1
+             ORDER BY priority ASC, created_at ASC`
+          )
+          .all(viewer.id) as unknown as DbApiKeyRow[])
+      : [];
+
+    for (const id of Object.keys(AI_PROVIDER_CATALOG) as AIProviderId[]) {
+      const p = doc.providers[id];
+      const pAdmin = adminRows.filter((r) => r.provider === id);
+      const pUser = userRows.filter((r) => r.provider === id);
+
+      let maskedKey: string | undefined;
+      // Only Admins can see masked preview of Admin Default keys; guests & regular users NEVER see key material
+      if (isAdmin && pAdmin.length > 0 && pAdmin[0].encrypted_key) {
+        try {
+          const decrypted = decryptSecret(pAdmin[0].encrypted_key, this.masterKey);
+          if (decrypted.trim()) maskedKey = maskSecret(decrypted);
+        } catch {
+          maskedKey = undefined;
+        }
+      }
+
+      const effectiveSource: 'user' | 'admin' | 'none' = !isLoggedIn
+        ? 'none'
+        : pUser.length > 0
+          ? 'user'
+          : pAdmin.length > 0
+            ? 'admin'
+            : 'none';
+
       providers[id] = {
         provider: id,
-        hasServerKey,
+        hasServerKey: isLoggedIn && pAdmin.length > 0,
         maskedKey,
+        adminKeyCount: isLoggedIn ? pAdmin.length : 0,
+        userKeyCount: isLoggedIn ? pUser.length : 0,
+        effectiveSource,
         model: p.model,
         liveModel: p.liveModel,
         sttModel: p.sttModel,
@@ -649,32 +1210,35 @@ export class TranslateDatabase {
     };
   }
 
-  updateSettings(patch: {
-    engineMode?: AppSettings['engineMode'];
-    liveProvider?: AppSettings['liveProvider'];
-    sttProvider?: AppSettings['sttProvider'];
-    translationProvider?: AppSettings['translationProvider'];
-    summaryProvider?: AppSettings['summaryProvider'];
-    enableTts?: boolean;
-    ttsVoice?: string;
-    ttsRate?: number;
-    fontSizePx?: number;
-    ledTheme?: 'dark' | 'light';
-    saveHistoryLocally?: boolean;
-    allowClientKeyOverride?: boolean;
-    providerUpdates?: Partial<
-      Record<
-        AIProviderId,
-        {
-          apiKey?: string | null;
-          model?: string;
-          liveModel?: string;
-          sttModel?: string;
-          baseUrl?: string;
-        }
-      >
-    >;
-  }): AppSettings {
+  updateSettings(
+    patch: {
+      engineMode?: AppSettings['engineMode'];
+      liveProvider?: AppSettings['liveProvider'];
+      sttProvider?: AppSettings['sttProvider'];
+      translationProvider?: AppSettings['translationProvider'];
+      summaryProvider?: AppSettings['summaryProvider'];
+      enableTts?: boolean;
+      ttsVoice?: string;
+      ttsRate?: number;
+      fontSizePx?: number;
+      ledTheme?: 'dark' | 'light';
+      saveHistoryLocally?: boolean;
+      allowClientKeyOverride?: boolean;
+      providerUpdates?: Partial<
+        Record<
+          AIProviderId,
+          {
+            apiKey?: string | null;
+            model?: string;
+            liveModel?: string;
+            sttModel?: string;
+            baseUrl?: string;
+          }
+        >
+      >;
+    },
+    viewer?: UserAccount | null
+  ): AppSettings {
     const doc = this.loadSettingsDoc();
     if (patch.engineMode) doc.engineMode = patch.engineMode;
     if (patch.liveProvider) doc.liveProvider = patch.liveProvider;
@@ -705,10 +1269,37 @@ export class TranslateDatabase {
         },
       ][]) {
         if (!update || !doc.providers[id]) continue;
+        // Backward-compatible sync of legacy single-key updates into the admin pool
         if (update.apiKey === null) {
           delete doc.providers[id].encryptedKey;
+          this.db.prepare("DELETE FROM api_keys WHERE scope = 'admin' AND provider = ?").run(id);
         } else if (typeof update.apiKey === 'string' && update.apiKey.trim()) {
-          doc.providers[id].encryptedKey = encryptSecret(update.apiKey.trim(), this.masterKey);
+          const encrypted = encryptSecret(update.apiKey.trim(), this.masterKey);
+          doc.providers[id].encryptedKey = encrypted;
+          const existingFirst = this.db
+            .prepare(
+              `SELECT id FROM api_keys
+               WHERE scope = 'admin' AND provider = ?
+               ORDER BY priority ASC, created_at ASC LIMIT 1`
+            )
+            .get(id) as { id: string } | undefined;
+          if (existingFirst) {
+            this.db
+              .prepare(
+                `UPDATE api_keys
+                 SET encrypted_key = ?, status = 'active', cooldown_until = NULL, last_error = NULL
+                 WHERE id = ?`
+              )
+              .run(encrypted, existingFirst.id);
+          } else {
+            this.addApiKey({
+              scope: 'admin',
+              provider: id,
+              apiKey: update.apiKey.trim(),
+              model: update.model || doc.providers[id].model,
+              baseUrl: update.baseUrl || doc.providers[id].baseUrl,
+            });
+          }
         }
         if (typeof update.model === 'string' && update.model.trim()) {
           doc.providers[id].model =
@@ -728,27 +1319,36 @@ export class TranslateDatabase {
     }
 
     this.saveSettingsDoc(doc);
-    return this.getPublicSettings();
+    return this.getPublicSettings(viewer);
   }
 
   resolveProviderCredentials(
     provider: AIProviderId,
+    user: UserAccount | null,
     clientOverride?: { apiKey?: string; model?: string; baseUrl?: string }
   ): { apiKey: string; model: string; liveModel?: string; sttModel?: string; baseUrl?: string } {
     const doc = this.loadSettingsDoc();
     const p = doc.providers[provider];
-    let serverKey = '';
-    if (p?.encryptedKey) {
-      try {
-        serverKey = decryptSecret(p.encryptedKey, this.masterKey).trim();
-      } catch {
-        serverKey = '';
-      }
+    const candidates = this.getDecryptedKeyCandidates(provider, user, {
+      model: clientOverride?.model,
+      baseUrl: clientOverride?.baseUrl,
+    });
+
+    if (candidates.length > 0) {
+      const first = candidates[0];
+      return {
+        apiKey: first.apiKey,
+        model: first.model,
+        liveModel: first.liveModel,
+        sttModel: first.sttModel,
+        baseUrl: first.baseUrl,
+      };
     }
 
-    const useClientKey = doc.allowClientKeyOverride && Boolean(clientOverride?.apiKey?.trim());
+    // Only authenticated users may test a raw draft key override; guests get NO key access!
+    const allowOverride = Boolean(user) && Boolean(clientOverride?.apiKey?.trim());
     return {
-      apiKey: useClientKey ? clientOverride!.apiKey!.trim() : serverKey,
+      apiKey: allowOverride ? clientOverride!.apiKey!.trim() : '',
       model: clientOverride?.model?.trim() || p.model,
       liveModel: p.liveModel,
       sttModel: p.sttModel,

@@ -16,7 +16,7 @@ import {
   type ConferenceSession,
   type TranscriptSegment,
 } from '@nch/shared';
-import { api, getClientApiKeys } from '../lib/api';
+import { api } from '../lib/api';
 
 interface HistoryViewProps {
   settings: AppSettings | null;
@@ -70,8 +70,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ settings }) => {
     setNotice(null);
     try {
       const provider = settings?.summaryProvider || settings?.translationProvider || 'gemini';
-      const clientKeys = getClientApiKeys();
-      const res = await api.summarizeSession(detail.session.id, provider, clientKeys[provider]);
+      const res = await api.summarizeSession(detail.session.id, provider);
       setDetail((prev) =>
         prev
           ? { ...prev, session: { ...prev.session, summaryMarkdown: res.summaryMarkdown } }

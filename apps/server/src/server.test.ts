@@ -298,3 +298,255 @@ test('RBAC: Admin login, Editor role grant, protected Glossary edits, and Contri
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('2-Tier API Key Pools: strict guest lock, hidden Admin keys for users, personal user pool priority, and automatic quota failover', async () => {
+  const { executeWithKeyPoolFailover } = await import('./ai/textProviders.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nch-keypool-'));
+  const { app, db } = await createAppServer({
+    dataDir: tmpDir,
+    dbPath: path.join(tmpDir, 'keypool.db'),
+    masterKey: crypto.randomBytes(32),
+    webDistDir: path.join(tmpDir, 'nonexistent'),
+  });
+
+  try {
+    // 1. Admin logs in and adds TWO Admin Default Gemini keys
+    const adminLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username: DEFAULT_ADMIN_USERNAME, password: DEFAULT_ADMIN_PASSWORD },
+    });
+    assert.equal(adminLogin.statusCode, 200);
+    const adminHeaders = { authorization: `Bearer ${adminLogin.json().token}` };
+
+    const addAdmin1 = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: adminHeaders,
+      payload: {
+        scope: 'admin',
+        provider: 'gemini',
+        label: 'Gemini Quản trị Chính',
+        apiKey: 'AIzaAdminKeyPrimary1111',
+      },
+    });
+    assert.equal(addAdmin1.statusCode, 200);
+    const adminKey1 = addAdmin1.json();
+
+    const addAdmin2 = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: adminHeaders,
+      payload: {
+        scope: 'admin',
+        provider: 'gemini',
+        label: 'Gemini Quản trị Dự phòng',
+        apiKey: 'AIzaAdminKeyBackup2222',
+      },
+    });
+    assert.equal(addAdmin2.statusCode, 200);
+
+    // 2. Unauthenticated guest is strictly blocked from using Admin keys or adding User keys
+    const guestListKeys = await app.inject({ method: 'GET', url: '/api/api-keys' });
+    assert.equal(guestListKeys.statusCode, 401);
+
+    const guestAddUserKey = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      payload: { scope: 'user', provider: 'gemini', apiKey: 'AIzaGuestShouldFail' },
+    });
+    assert.equal(guestAddUserKey.statusCode, 401);
+
+    const guestTranslate = await app.inject({
+      method: 'POST',
+      url: '/api/translate/text',
+      payload: { text: 'Hello', sourceLang: 'en', targetLang: 'vi', provider: 'gemini' },
+    });
+    assert.equal(guestTranslate.statusCode, 401);
+
+    const guestSettings = await app.inject({ method: 'GET', url: '/api/settings' });
+    assert.equal(guestSettings.statusCode, 200);
+    assert.equal(guestSettings.json().providers.gemini.hasServerKey, false);
+    assert.equal(guestSettings.json().providers.gemini.maskedKey, undefined);
+
+    // 3. Admin creates a regular doctor user ("bs.minh") and a second user ("bs.hoa")
+    const createMinh = await app.inject({
+      method: 'POST',
+      url: '/api/admin/users',
+      headers: adminHeaders,
+      payload: {
+        username: 'bs.minh',
+        displayName: 'BS. Trần Minh',
+        role: 'viewer',
+        password: 'MinhPassword123',
+      },
+    });
+    assert.equal(createMinh.statusCode, 200);
+
+    const createHoa = await app.inject({
+      method: 'POST',
+      url: '/api/admin/users',
+      headers: adminHeaders,
+      payload: {
+        username: 'bs.hoa',
+        displayName: 'BS. Lê Hoa',
+        role: 'viewer',
+        password: 'HoaPassword123',
+      },
+    });
+    assert.equal(createHoa.statusCode, 200);
+
+    const minhLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username: 'bs.minh', password: 'MinhPassword123' },
+    });
+    const minhToken = minhLogin.json().token as string;
+    const minhHeaders = { authorization: `Bearer ${minhToken}` };
+    const minhUser = db.getUserByToken(minhToken)!;
+
+    const hoaLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username: 'bs.hoa', password: 'HoaPassword123' },
+    });
+    const hoaHeaders = { authorization: `Bearer ${hoaLogin.json().token}` };
+
+    // 4. Logged-in user defaults to Admin keys WITHOUT ever seeing Admin key strings!
+    const minhPool1 = await app.inject({ method: 'GET', url: '/api/api-keys', headers: minhHeaders });
+    assert.equal(minhPool1.statusCode, 200);
+    const pool1 = minhPool1.json();
+    assert.equal(pool1.adminKeys.length, 0, 'Regular user must NEVER receive adminKeys array');
+    assert.equal(pool1.adminProviderCounts.gemini.total, 2);
+    assert.equal(pool1.effectiveSourceByProvider.gemini, 'admin');
+
+    const minhSettings = await app.inject({ method: 'GET', url: '/api/settings', headers: minhHeaders });
+    assert.equal(minhSettings.json().providers.gemini.hasServerKey, true);
+    assert.equal(minhSettings.json().providers.gemini.maskedKey, undefined);
+
+    // Regular user cannot add/modify/delete/test Admin keys (403)
+    const userAddAdminAttempt = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: minhHeaders,
+      payload: { scope: 'admin', provider: 'gemini', apiKey: 'AIzaUnauthorizedAdmin' },
+    });
+    assert.equal(userAddAdminAttempt.statusCode, 403);
+
+    const userDeleteAdminAttempt = await app.inject({
+      method: 'DELETE',
+      url: `/api/api-keys/${adminKey1.id}`,
+      headers: minhHeaders,
+    });
+    assert.equal(userDeleteAdminAttempt.statusCode, 403);
+
+    // Backend resolution defaults to Admin pool for BS. Minh
+    const defaultCandidates = db.getDecryptedKeyCandidates('gemini', minhUser);
+    assert.equal(defaultCandidates.length, 2);
+    assert.equal(defaultCandidates[0].scope, 'admin');
+    assert.equal(defaultCandidates[0].apiKey, 'AIzaAdminKeyPrimary1111');
+
+    // 5. User adds TWO personal supplementary Gemini keys -> prioritized over Admin pool
+    const addUser1 = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: minhHeaders,
+      payload: {
+        scope: 'user',
+        provider: 'gemini',
+        label: 'Key cá nhân #1',
+        apiKey: 'AIzaUserMinhKey1111',
+      },
+    });
+    assert.equal(addUser1.statusCode, 200);
+    const userKey1 = addUser1.json();
+
+    const addUser2 = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: minhHeaders,
+      payload: {
+        scope: 'user',
+        provider: 'gemini',
+        label: 'Key cá nhân #2',
+        apiKey: 'AIzaUserMinhKey2222',
+      },
+    });
+    assert.equal(addUser2.statusCode, 200);
+
+    // Another user (BS. Hoa) cannot see or delete BS. Minh's personal keys
+    const hoaDeleteMinhKey = await app.inject({
+      method: 'DELETE',
+      url: `/api/api-keys/${userKey1.id}`,
+      headers: hoaHeaders,
+    });
+    assert.equal(hoaDeleteMinhKey.statusCode, 403);
+
+    // Priority order for BS. Minh: [User #1, User #2, Admin #1, Admin #2]
+    const fullCandidates = db.getDecryptedKeyCandidates('gemini', minhUser);
+    assert.deepEqual(
+      fullCandidates.map((c) => c.apiKey),
+      [
+        'AIzaUserMinhKey1111',
+        'AIzaUserMinhKey2222',
+        'AIzaAdminKeyPrimary1111',
+        'AIzaAdminKeyBackup2222',
+      ]
+    );
+
+    // 6. Automatic Quota Failover: User #1 hits 429 -> seamlessly rotates to User #2!
+    const exec1 = await executeWithKeyPoolFailover({
+      candidates: fullCandidates.map((c) => ({
+        provider: 'gemini',
+        apiKey: c.apiKey,
+        model: c.model,
+        keyId: c.id,
+        keyScope: c.scope,
+        keyLabel: c.label,
+      })),
+      run: async (auth) => {
+        if (auth.apiKey === 'AIzaUserMinhKey1111') {
+          throw new Error('Gemini API lỗi (429): RESOURCE_EXHAUSTED quota exceeded');
+        }
+        return `translated-by-${auth.apiKey}`;
+      },
+      onSuccess: (keyId) => db.markApiKeySuccess(keyId),
+      onFailover: (keyId, msg, kind) => db.markApiKeyFailure(keyId, msg, kind),
+    });
+
+    assert.equal(exec1.result, 'translated-by-AIzaUserMinhKey2222');
+    assert.equal(exec1.failoverCount, 1);
+    assert.equal(exec1.usedScope, 'user');
+
+    // On subsequent request, cooled-down User #1 moves behind active keys; User #2 is selected first!
+    const afterCooldownCandidates = db.getDecryptedKeyCandidates('gemini', minhUser);
+    assert.equal(afterCooldownCandidates[0].apiKey, 'AIzaUserMinhKey2222');
+
+    // If User #2 ALSO hits 429, failover seamlessly continues to Admin #1!
+    const exec2 = await executeWithKeyPoolFailover({
+      candidates: afterCooldownCandidates.map((c) => ({
+        provider: 'gemini',
+        apiKey: c.apiKey,
+        model: c.model,
+        keyId: c.id,
+        keyScope: c.scope,
+        keyLabel: c.label,
+      })),
+      run: async (auth) => {
+        if (auth.apiKey === 'AIzaUserMinhKey2222') {
+          throw new Error('Gemini API lỗi (429): rate limit exceeded');
+        }
+        return `translated-by-${auth.apiKey}`;
+      },
+      onSuccess: (keyId) => db.markApiKeySuccess(keyId),
+      onFailover: (keyId, msg, kind) => db.markApiKeyFailure(keyId, msg, kind),
+    });
+
+    assert.equal(exec2.result, 'translated-by-AIzaAdminKeyPrimary1111');
+    assert.equal(exec2.failoverCount, 1);
+    assert.equal(exec2.usedScope, 'admin');
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,7 @@
 import type {
   AIProviderId,
+  ApiKeyPoolOverview,
+  ApiKeyScope,
   AppSettings,
   AuthSessionResponse,
   AuthStatusResponse,
@@ -11,6 +13,7 @@ import type {
   GlossaryTerm,
   LanguageCode,
   LiveRoomInfo,
+  ManagedApiKey,
   TranscriptSegment,
   UserAccount,
   UserRole,
@@ -176,7 +179,7 @@ export const api = {
       ? Promise.resolve({
           status: 'ok',
           service: 'NCH-AgentTranslate (Standalone)',
-          version: '1.2.0',
+          version: '1.3.0',
           activeRooms: 0,
         })
       : apiFetch<{ status: string; service: string; version: string; activeRooms: number }>(
@@ -271,16 +274,72 @@ export const api = {
   // Settings
   getSettings: (): Promise<AppSettings> =>
     currentRuntimeMode === 'standalone'
-      ? standaloneStore.getSettings()
+      ? standaloneStore.getSettings(getAuthToken())
       : apiFetch<AppSettings>('/api/settings'),
 
   updateSettings: (patch: Record<string, unknown>): Promise<AppSettings> =>
     currentRuntimeMode === 'standalone'
-      ? standaloneStore.updateSettings(patch)
+      ? standaloneStore.updateSettings(getAuthToken(), patch)
       : apiFetch<AppSettings>('/api/settings', {
           method: 'PUT',
           body: JSON.stringify(patch),
         }),
+
+  // 2-Tier API Key Pools (1: Admin Default Pool, 2: User Supplementary Pool)
+  listApiKeys: (): Promise<ApiKeyPoolOverview> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.listApiKeys(getAuthToken())
+      : apiFetch<ApiKeyPoolOverview>('/api/api-keys'),
+
+  addApiKey: (payload: {
+    scope: ApiKeyScope;
+    provider: AIProviderId;
+    label?: string;
+    apiKey: string;
+    model?: string;
+    baseUrl?: string;
+  }): Promise<ManagedApiKey> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.addApiKey(getAuthToken(), payload)
+      : apiFetch<ManagedApiKey>('/api/api-keys', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+
+  updateApiKey: (
+    id: string,
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      model?: string | null;
+      baseUrl?: string | null;
+      priority?: number;
+      resetStatus?: boolean;
+    }
+  ): Promise<ManagedApiKey> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.updateApiKey(getAuthToken(), id, patch)
+      : apiFetch<ManagedApiKey>(`/api/api-keys/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }),
+
+  deleteApiKey: (id: string): Promise<{ ok: boolean }> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.deleteApiKey(getAuthToken(), id)
+      : apiFetch<{ ok: boolean }>(`/api/api-keys/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
+
+  testApiKeyById: (
+    id: string
+  ): Promise<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.testApiKeyById(getAuthToken(), id)
+      : apiFetch<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }>(
+          `/api/api-keys/${encodeURIComponent(id)}/test`,
+          { method: 'POST', body: JSON.stringify({}) }
+        ),
 
   testProvider: (payload: {
     provider: AIProviderId;
@@ -289,7 +348,7 @@ export const api = {
     baseUrl?: string;
   }) =>
     currentRuntimeMode === 'standalone'
-      ? standaloneStore.testProvider(payload)
+      ? standaloneStore.testProvider(getAuthToken(), payload)
       : apiFetch<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }>(
           '/api/settings/test-provider',
           {
@@ -507,14 +566,14 @@ export const api = {
           method: 'DELETE',
         }),
 
-  summarizeSession: (id: string, provider?: AIProviderId, clientApiKey?: string) =>
+  summarizeSession: (id: string, provider?: AIProviderId) =>
     currentRuntimeMode === 'standalone'
-      ? standaloneStore.summarizeSession(id, provider, clientApiKey)
+      ? standaloneStore.summarizeSession(getAuthToken(), id, provider)
       : apiFetch<{ summaryMarkdown: string; provider: AIProviderId }>(
           `/api/sessions/${encodeURIComponent(id)}/summarize`,
           {
             method: 'POST',
-            body: JSON.stringify({ provider, clientApiKey }),
+            body: JSON.stringify({ provider }),
           }
         ),
 

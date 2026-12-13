@@ -1,8 +1,10 @@
 import {
   buildMedicalSystemInstruction,
+  classifyFailoverError,
   LANGUAGES,
   normalizeGeminiModel,
   type AIProviderId,
+  type ApiKeyScope,
   type GlossaryTerm,
   type LanguageCode,
   type TranscriptSegment,
@@ -15,6 +17,71 @@ export interface ProviderAuth {
   model: string;
   sttModel?: string;
   baseUrl?: string;
+  keyId?: string;
+  keyScope?: ApiKeyScope;
+  keyLabel?: string;
+}
+
+export interface KeyPoolExecutionResult<T> {
+  result: T;
+  usedKeyId?: string;
+  usedScope?: ApiKeyScope;
+  usedLabel?: string;
+  failoverCount: number;
+}
+
+/**
+ * Executes an AI provider call against an ordered multi-key pool (User Pool -> Admin Pool).
+ * Whenever a key hits quota / rate-limit (429 / RESOURCE_EXHAUSTED) or invalid auth (401 / 403),
+ * automatically cools down or flags that key and immediately retries with the next key in the pool.
+ */
+export async function executeWithKeyPoolFailover<T>(params: {
+  candidates: ProviderAuth[];
+  run: (auth: ProviderAuth) => Promise<T>;
+  onSuccess?: (keyId: string) => void;
+  onFailover?: (keyId: string, errorMessage: string, kind: 'cooldown' | 'error') => void;
+}): Promise<KeyPoolExecutionResult<T>> {
+  if (params.candidates.length === 0) {
+    throw new Error('Chưa cấu hình API Key khả dụng cho hãng AI đang chọn.');
+  }
+
+  let lastError: Error | null = null;
+  let failoverCount = 0;
+
+  for (let i = 0; i < params.candidates.length; i++) {
+    const candidate = params.candidates[i];
+    try {
+      const result = await params.run(candidate);
+      if (candidate.keyId) {
+        params.onSuccess?.(candidate.keyId);
+      }
+      return {
+        result,
+        usedKeyId: candidate.keyId,
+        usedScope: candidate.keyScope,
+        usedLabel: candidate.keyLabel,
+        failoverCount,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      lastError = err instanceof Error ? err : new Error(message);
+      const kind = classifyFailoverError(message);
+
+      if (kind && candidate.keyId) {
+        params.onFailover?.(candidate.keyId, message, kind);
+      }
+
+      const hasMore = i + 1 < params.candidates.length;
+      if (kind && hasMore) {
+        failoverCount += 1;
+        continue;
+      }
+
+      throw lastError;
+    }
+  }
+
+  throw lastError ?? new Error('Tất cả API Key trong danh sách đều không thể kết nối.');
 }
 
 export interface TranslationResult {

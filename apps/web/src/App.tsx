@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import {
   AI_PROVIDER_CATALOG,
+  classifyFailoverError,
   FOREIGN_LANGUAGES,
   LANGUAGES,
   matchGlossaryTerms,
@@ -54,7 +55,7 @@ import { TwoWayView } from './components/TwoWayView';
 import {
   api,
   detectRuntimeMode,
-  getClientApiKeys,
+  getAuthToken,
   resolveWsUrl,
   type RuntimeMode,
 } from './lib/api';
@@ -70,8 +71,11 @@ import { StreamingAudioPlayer } from './lib/audioPlayer';
 import { renderHighlightedMedicalText } from './lib/highlight';
 import {
   callDirectGeminiAudioTranslate,
+  executeStandaloneWithFailover,
+  markStandaloneKeyFailure,
+  markStandaloneKeySuccess,
   openBrowserGeminiLiveSocket,
-  resolveStandaloneProviderCreds,
+  resolveStandaloneKeyCandidates,
   standaloneStore,
 } from './lib/standaloneRuntime';
 
@@ -191,10 +195,12 @@ const InterpreterWorkspace: React.FC = () => {
   };
 
   const handleLogout = async () => {
+    if (isLive) stopSession();
     await api.logout();
     setCurrentUser(null);
     if (tab === 'admin') setTab('cabin');
     setNotice({ level: 'info', text: 'Đã đăng xuất khỏi tài khoản.' });
+    void loadInitialData();
   };
 
   useEffect(() => {
@@ -384,6 +390,16 @@ const InterpreterWorkspace: React.FC = () => {
     if (isLive) stopSession();
     setNotice(null);
 
+    // STRICT GUEST GATE: Unauthenticated users cannot start AI translation or use Admin Default API keys
+    if (!currentUser) {
+      setNotice({
+        level: 'warning',
+        text: 'Vui lòng đăng nhập tài khoản để bắt đầu phiên dịch AI. Tài khoản chưa đăng nhập không được phép sử dụng API Quản trị mặc định.',
+      });
+      setAuthModalMode('login');
+      return;
+    }
+
     const src = override?.src ?? sourceLang;
     const dst = override?.dst ?? targetLang;
     const sessionMode = override?.mode ?? (tab === 'twoway' ? 'two_way' : 'cabin');
@@ -391,11 +407,23 @@ const InterpreterWorkspace: React.FC = () => {
 
     // =================== BROWSER STANDALONE MODE (GitHub Pages / Local) ===================
     if (runtimeMode === 'standalone') {
+      const token = getAuthToken();
       const terms = await standaloneStore.listTerms({ enabledOnly: true });
       const activeProvider =
         settings?.engineMode === 'expert_pipeline'
           ? settings.translationProvider
           : settings?.liveProvider ?? 'gemini';
+
+      const geminiCandidates = await resolveStandaloneKeyCandidates(token, 'gemini');
+      const activeCandidates = await resolveStandaloneKeyCandidates(token, activeProvider);
+      if (activeCandidates.length === 0) {
+        setNotice({
+          level: 'warning',
+          text: `Chưa có API Key cho ${AI_PROVIDER_CATALOG[activeProvider].name} (cả API User bổ sung lẫn API Quản trị mặc định). Hãy mở Cấu hình AI (⚙) để thêm Key.`,
+        });
+        return;
+      }
+
       const localSess = standaloneStore.createLocalSession({
         title: `Hội thảo Y khoa ${new Date().toLocaleDateString('vi-VN')} ${new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
         mode: sessionMode,
@@ -414,28 +442,38 @@ const InterpreterWorkspace: React.FC = () => {
 
       if (!shouldCaptureAudio) return;
 
-      const clientKeys = getClientApiKeys();
-      const geminiCreds = await resolveStandaloneProviderCreds('gemini', clientKeys);
       let directLiveConnected = false;
+      const triedLiveKeyIds = new Set<string>();
 
-      // Try direct browser WebSocket to Gemini 4 Live Translate when Gemini key is available in Live mode
-      if (
-        (settings?.engineMode ?? 'live_direct') === 'live_direct' &&
-        (settings?.liveProvider ?? 'gemini') === 'gemini' &&
-        geminiCreds.apiKey
-      ) {
+      const connectBrowserGeminiLive = async () => {
+        const candidates = await resolveStandaloneKeyCandidates(token, 'gemini');
+        const nextCandidate = candidates.find(
+          (c) => c.apiKey && (!c.keyId || !triedLiveKeyIds.has(c.keyId))
+        );
+        if (!nextCandidate) {
+          setNotice({
+            level: 'warning',
+            text: 'Luồng Gemini Live đang tạm chuyển sang chế độ phân đoạn âm thanh Gemini 3.5 Flash-Lite để duy trì nhận diện tiếng Việt chuẩn xác.',
+          });
+          return;
+        }
+        if (nextCandidate.keyId) triedLiveKeyIds.add(nextCandidate.keyId);
+        const sourceLabel =
+          nextCandidate.keyScope === 'user' ? 'API User bổ sung' : 'API Quản trị mặc định';
+
         directLiveRef.current = openBrowserGeminiLiveSocket({
-          apiKey: geminiCreds.apiKey,
-          model: geminiCreds.liveModel || 'gemini-4-live-translate',
+          apiKey: nextCandidate.apiKey,
+          model: nextCandidate.liveModel || 'gemini-4-live-translate',
           sourceLang: src,
           targetLang: dst,
           terms,
           enableTts,
           onReady: () => {
             directLiveConnected = true;
+            markStandaloneKeySuccess(nextCandidate.keyId);
             setNotice({
               level: 'info',
-              text: `Đã kết nối trực tiếp Gemini 4 Live Translate trên trình duyệt (đã nạp ${terms.length} thuật ngữ Nhi khoa).`,
+              text: `Đã kết nối trực tiếp Gemini 4 Live Translate (${sourceLabel}, nạp ${terms.length} thuật ngữ Nhi khoa).`,
             });
           },
           onPartial: (s, t) => setPartialText({ sourceText: s, translatedText: t }),
@@ -456,20 +494,45 @@ const InterpreterWorkspace: React.FC = () => {
           onError: (reason) => {
             directLiveConnected = false;
             directLiveRef.current = null;
-            setNotice({
-              level: 'warning',
-              text: `${reason}. Đang tự chuyển sang chế độ phân đoạn Gemini Audio trực tiếp.`,
+            const kind = classifyFailoverError(reason);
+            if (kind) markStandaloneKeyFailure(nextCandidate.keyId, reason, kind);
+            // Try rotating to next available Gemini key automatically if more exist
+            void resolveStandaloneKeyCandidates(token, 'gemini').then((remaining) => {
+              const hasAnother = remaining.some(
+                (c) => c.apiKey && (!c.keyId || !triedLiveKeyIds.has(c.keyId))
+              );
+              if (hasAnother) {
+                setNotice({
+                  level: 'info',
+                  text: 'API Key đang dùng gặp giới hạn/sự cố — đang tự động chuyển sang API Key dự phòng tiếp theo...',
+                });
+                void connectBrowserGeminiLive();
+              } else {
+                setNotice({
+                  level: 'warning',
+                  text: `${reason}. Đang tự chuyển sang chế độ phân đoạn Gemini 3.5 Flash-Lite Audio trực tiếp.`,
+                });
+              }
             });
           },
         });
+      };
+
+      // Try direct browser WebSocket to Gemini 4 Live Translate when Gemini key is available in Live mode
+      if (
+        (settings?.engineMode ?? 'live_direct') === 'live_direct' &&
+        (settings?.liveProvider ?? 'gemini') === 'gemini' &&
+        geminiCandidates.length > 0
+      ) {
+        void connectBrowserGeminiLive();
       }
 
-      // If user chose non-Gemini LLM or has no Gemini key, also enable Browser SpeechRecognition for microphone!
+      // Only use Browser SpeechRecognition if explicitly selected in Expert Pipeline
       const useBrowserSpeech =
         audioSourceMode === 'microphone' &&
         isBrowserSpeechSupported() &&
-        (!geminiCreds.apiKey ||
-          (settings?.engineMode === 'expert_pipeline' && settings.sttProvider === 'browser'));
+        settings?.engineMode === 'expert_pipeline' &&
+        settings.sttProvider === 'browser';
 
       if (useBrowserSpeech) {
         browserSttRef.current = startBrowserSpeechRecognition({
@@ -478,14 +541,20 @@ const InterpreterWorkspace: React.FC = () => {
           onFinal: (text) => {
             void standaloneStore
               .translateLocalText({
+                token,
                 text,
                 sourceLang: src,
                 targetLang: dst,
                 provider: activeProvider,
-                clientKeys,
                 terms,
               })
-              .then((res) =>
+              .then((res) => {
+                if (res.failoverCount > 0) {
+                  setNotice({
+                    level: 'info',
+                    text: 'API Key trước đó hết hạn mức — đã tự động chuyển sang API Key dự phòng thành công!',
+                  });
+                }
                 appendStandaloneSegment({
                   activeSessionId: localSess.id,
                   src,
@@ -495,8 +564,8 @@ const InterpreterWorkspace: React.FC = () => {
                   providerUsed: activeProvider,
                   latencyMs: res.latencyMs,
                   terms,
-                })
-              )
+                });
+              })
               .catch((err) =>
                 setNotice({
                   level: 'error',
@@ -508,23 +577,37 @@ const InterpreterWorkspace: React.FC = () => {
         });
       }
 
-      // Rolling 4s Gemini Multimodal Audio chunk flush when Gemini key exists and Live WS isn't active
-      if (geminiCreds.apiKey && !useBrowserSpeech) {
+      // Rolling ~2.8s Gemini Multimodal Audio chunk flush with automatic multi-key pool failover
+      if (geminiCandidates.length > 0 && !useBrowserSpeech) {
         let busy = false;
         standaloneFlushTimerRef.current = window.setInterval(() => {
-          if (directLiveConnected || busy || standalonePcmChunksRef.current.length < 14) return;
+          if (directLiveConnected || busy || standalonePcmChunksRef.current.length < 10) return;
           busy = true;
           const chunks = standalonePcmChunksRef.current.splice(0);
-          void callDirectGeminiAudioTranslate({
-            apiKey: geminiCreds.apiKey,
-            model: geminiCreds.model || 'gemini-3.5-flash-lite',
-            pcmBase64Chunks: chunks,
-            sampleRate: 16000,
-            sourceLang: src,
-            targetLang: dst,
-            terms,
-          })
-            .then((res) => {
+          void resolveStandaloneKeyCandidates(token, 'gemini')
+            .then((poolCandidates) =>
+              executeStandaloneWithFailover({
+                candidates: poolCandidates,
+                run: (creds) =>
+                  callDirectGeminiAudioTranslate({
+                    apiKey: creds.apiKey,
+                    model: creds.model || 'gemini-3.5-flash-lite',
+                    pcmBase64Chunks: chunks,
+                    sampleRate: 16000,
+                    sourceLang: src,
+                    targetLang: dst,
+                    terms,
+                  }),
+              })
+            )
+            .then((execRes) => {
+              if (execRes.failoverCount > 0) {
+                setNotice({
+                  level: 'info',
+                  text: 'API Key trước đó vừa hết hạn mức — hệ thống đã tự động chuyển sang API Key dự phòng!',
+                });
+              }
+              const res = execRes.result;
               if (res.sourceText || res.translatedText) {
                 appendStandaloneSegment({
                   activeSessionId: localSess.id,
@@ -547,12 +630,7 @@ const InterpreterWorkspace: React.FC = () => {
             .finally(() => {
               busy = false;
             });
-        }, 1200);
-      } else if (!geminiCreds.apiKey) {
-        setNotice({
-          level: 'warning',
-          text: 'Chế độ độc lập trên trình duyệt: Hãy vào mục Cài đặt (⚙) nhập API Key Google Gemini (có gói miễn phí) để phiên dịch âm thanh AI đầy đủ.',
-        });
+        }, 1000);
       }
 
       try {
@@ -591,10 +669,10 @@ const InterpreterWorkspace: React.FC = () => {
     wsRef.current = ws;
 
     ws.onopen = async () => {
-      const clientApiKeys = getClientApiKeys();
       ws.send(
         JSON.stringify({
           type: 'session.start',
+          authToken: getAuthToken(),
           mode: sessionMode,
           sourceLang: src,
           targetLang: dst,
@@ -604,7 +682,6 @@ const InterpreterWorkspace: React.FC = () => {
           translationProvider: settings?.translationProvider ?? 'gemini',
           activeCategoryIds: enabledCategoryIds,
           enableTts,
-          clientApiKeys,
         })
       );
 
@@ -745,6 +822,15 @@ const InterpreterWorkspace: React.FC = () => {
     const clean = text.trim();
     if (!clean) return;
 
+    if (!currentUser) {
+      setNotice({
+        level: 'warning',
+        text: 'Vui lòng đăng nhập tài khoản để dịch AI. Tài khoản chưa đăng nhập không được phép sử dụng API Quản trị mặc định.',
+      });
+      setAuthModalMode('login');
+      return;
+    }
+
     if (runtimeMode === 'standalone') {
       const terms = await standaloneStore.listTerms({ enabledOnly: true });
       const activeProvider =
@@ -769,11 +855,11 @@ const InterpreterWorkspace: React.FC = () => {
 
       try {
         const res = await standaloneStore.translateLocalText({
+          token: getAuthToken(),
           text: clean,
           sourceLang: src,
           targetLang: dst,
           provider: activeProvider,
-          clientKeys: getClientApiKeys(),
           terms,
         });
         appendStandaloneSegment({
@@ -787,10 +873,10 @@ const InterpreterWorkspace: React.FC = () => {
           speakerLabel,
           terms,
         });
-        if (res.usedDemoFallback) {
+        if (res.failoverCount > 0) {
           setNotice({
-            level: 'warning',
-            text: `Đang chạy chế độ khớp từ điển mẫu vì chưa nhập API Key ${activeProvider.toUpperCase()}. Nhấn biểu tượng Cài đặt (⚙) để dán API Key Gemini/OpenAI/Claude/Grok.`,
+            level: 'info',
+            text: 'API Key trước đó vừa hết hạn mức — hệ thống đã tự động chuyển sang API Key dự phòng thành công!',
           });
         }
       } catch (err) {
@@ -1046,6 +1132,24 @@ const InterpreterWorkspace: React.FC = () => {
             <span>{notice.text}</span>
             <button type="button" className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setNotice(null)}>
               <X size={14} />
+            </button>
+          </div>
+        )}
+
+        {!currentUser && (tab === 'cabin' || tab === 'twoway') && (
+          <div className="notice-banner notice-banner--warning">
+            <span>
+              <strong>Chưa đăng nhập tài khoản:</strong> Người dùng chưa đăng nhập không thể sử dụng{' '}
+              <strong>API Quản trị mặc định</strong> và không thể thêm{' '}
+              <strong>API User bổ sung</strong>. Vui lòng đăng nhập tài khoản do Quản trị viên cấp để
+              bắt đầu phiên dịch AI.
+            </span>
+            <button
+              type="button"
+              className="btn btn--primary btn--sm"
+              onClick={() => setAuthModalMode('login')}
+            >
+              <LogIn size={13} /> Đăng nhập ngay
             </button>
           </div>
         )}
@@ -1493,6 +1597,8 @@ const InterpreterWorkspace: React.FC = () => {
         {tab === 'admin' && currentUser?.role === 'admin' && (
           <AdminView
             currentUser={currentUser}
+            settings={settings}
+            onSettingsUpdated={setSettings}
             onGlossaryChanged={() => void loadInitialData()}
           />
         )}
@@ -1534,6 +1640,7 @@ const InterpreterWorkspace: React.FC = () => {
           defaultAdminActive={defaultAdminActive}
           onSuccessLogin={(user) => {
             setCurrentUser(user);
+            void loadInitialData();
             setNotice({
               level: 'info',
               text: `Xin chào ${user.displayName}! Bạn đã đăng nhập với quyền ${
@@ -1542,7 +1649,11 @@ const InterpreterWorkspace: React.FC = () => {
                   : user.role === 'editor'
                     ? 'Biên tập viên Từ điển'
                     : 'Thành viên'
-              }.`,
+              }. ${
+                user.role !== 'admin'
+                  ? 'Tài khoản của bạn mặc định dùng được bộ API Quản trị (đã bảo mật) hoặc bạn có thể thêm API User bổ sung trong Cài đặt.'
+                  : ''
+              }`,
             });
             if (user.role === 'admin') setTab('admin');
           }}

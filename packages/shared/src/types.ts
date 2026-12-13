@@ -178,6 +178,94 @@ export function normalizeGeminiModel(model?: string): string {
   return DEPRECATED_GEMINI_MODEL_MIGRATIONS[clean] ?? clean;
 }
 
+export type ApiKeyScope = 'admin' | 'user';
+export type ApiKeyHealthStatus = 'active' | 'cooldown' | 'error';
+
+export interface ManagedApiKey {
+  id: string;
+  scope: ApiKeyScope;
+  ownerUserId?: string;
+  provider: AIProviderId;
+  label: string;
+  /** Masked preview (e.g. AIzaS••••••9999). NEVER returned for admin keys to non-admin users. */
+  maskedKey: string;
+  model?: string;
+  baseUrl?: string;
+  enabled: boolean;
+  priority: number;
+  status: ApiKeyHealthStatus;
+  cooldownUntil?: string;
+  lastError?: string;
+  lastUsedAt?: string;
+  usageCount: number;
+  createdAt: string;
+}
+
+export interface ProviderPoolCount {
+  total: number;
+  active: number;
+  cooldown: number;
+}
+
+export interface ApiKeyPoolOverview {
+  /** Only populated when the logged-in user has role === 'admin'. Empty for non-admin users. */
+  adminKeys: ManagedApiKey[];
+  /** Non-sensitive availability counts of Admin Default keys (zero key material exposed). */
+  adminProviderCounts: Record<AIProviderId, ProviderPoolCount>;
+  /** Personal supplementary API keys belonging exclusively to the logged-in user. */
+  userKeys: ManagedApiKey[];
+  /** Resolved source priority per provider for the logged-in user ('user' -> 'admin' -> 'none'). */
+  effectiveSourceByProvider: Record<AIProviderId, 'user' | 'admin' | 'none'>;
+}
+
+const QUOTA_ERROR_PATTERNS = [
+  /\b429\b/i,
+  /resource[_\s-]*exhausted/i,
+  /quota/i,
+  /rate[_\s-]*limit/i,
+  /too\s+many\s+requests/i,
+  /insufficient[_\s-]*quota/i,
+  /billing/i,
+  /limit\s+reached/i,
+  /overloaded/i,
+  /\b503\b/i,
+  /credit\s+balance\s+is\s+too\s+low/i,
+];
+
+const INVALID_KEY_ERROR_PATTERNS = [
+  /\b401\b/i,
+  /\b403\b/i,
+  /api[_\s-]*key[_\s-]*invalid/i,
+  /api\s+key\s+not\s+valid/i,
+  /invalid[_\s-]*api[_\s-]*key/i,
+  /incorrect\s+api\s+key/i,
+  /authentication[_\s-]*error/i,
+  /permission[_\s-]*denied/i,
+  /unauthorized/i,
+  /key\s+expired/i,
+  /revoked/i,
+];
+
+export function isQuotaOrRateLimitError(message: string): boolean {
+  return QUOTA_ERROR_PATTERNS.some((re) => re.test(message));
+}
+
+export function isInvalidKeyError(message: string): boolean {
+  return INVALID_KEY_ERROR_PATTERNS.some((re) => re.test(message));
+}
+
+/**
+ * Classifies an AI provider API error for automatic multi-key pool failover:
+ * - 'cooldown': quota / rate-limit / 429 error -> temporarily cool down key and rotate to next key.
+ * - 'error': invalid / revoked / 401 / 403 key -> mark key errored and rotate to next key.
+ * - null: non-key error (e.g., bad request payload or transient client abort).
+ */
+export function classifyFailoverError(message: string): 'cooldown' | 'error' | null {
+  if (isQuotaOrRateLimitError(message)) return 'cooldown';
+  if (isInvalidKeyError(message)) return 'error';
+  return null;
+}
+
 export type UserRole = 'admin' | 'editor' | 'viewer';
 
 export interface UserAccount {
@@ -293,6 +381,9 @@ export interface ProviderConfigStatus {
   provider: AIProviderId;
   hasServerKey: boolean;
   maskedKey?: string;
+  adminKeyCount?: number;
+  userKeyCount?: number;
+  effectiveSource?: 'user' | 'admin' | 'none';
   model: string;
   liveModel?: string;
   sttModel?: string;
@@ -329,6 +420,7 @@ export interface LiveRoomInfo {
 export type WsClientMessage =
   | {
       type: 'session.start';
+      authToken?: string;
       sessionId?: string;
       title?: string;
       mode: SessionMode;

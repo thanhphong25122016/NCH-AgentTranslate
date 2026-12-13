@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
 import {
+  classifyFailoverError,
   matchGlossaryTerms,
   type AIProviderId,
   type EngineMode,
@@ -9,12 +10,14 @@ import {
   type SessionMode,
   type SttProviderId,
   type TranscriptSegment,
+  type UserAccount,
   type WsClientMessage,
   type WsServerMessage,
 } from '@nch/shared';
 import { createGeminiLiveBridge, type LiveSessionBridge } from './ai/geminiLiveBridge.js';
 import { createOpenAIRealtimeBridge } from './ai/openaiRealtimeBridge.js';
 import {
+  executeWithKeyPoolFailover,
   processAudioChunkPipeline,
   translateMedicalText,
   type ProviderAuth,
@@ -26,6 +29,7 @@ import type { LiveRoomManager } from './rooms.js';
 interface ActiveInterpreterState {
   sessionId: string;
   roomCode: string;
+  user: UserAccount;
   mode: SessionMode;
   sourceLang: LanguageCode;
   targetLang: LanguageCode;
@@ -35,12 +39,12 @@ interface ActiveInterpreterState {
   translationProvider: AIProviderId;
   enableTts: boolean;
   glossaryTerms: GlossaryTerm[];
-  clientApiKeys?: Partial<Record<AIProviderId, string>>;
   clientBaseUrl?: string;
   clientModel?: string;
   sequence: number;
   liveBridge: LiveSessionBridge | null;
   liveConnected: boolean;
+  liveAttemptedKeyIds: Set<string>;
   pcmBuffers: Buffer[];
   pcmSampleRate: number;
   pcmBytesQueued: number;
@@ -62,19 +66,22 @@ export function attachWebSocketHandler(
     }
   };
 
-  const resolveAuth = (provider: AIProviderId): ProviderAuth => {
-    const creds = db.resolveProviderCredentials(provider, {
-      apiKey: active?.clientApiKeys?.[provider],
-      baseUrl: provider === 'custom' ? active?.clientBaseUrl : undefined,
-      model: active?.translationProvider === provider ? active?.clientModel : undefined,
+  const getCandidateAuthList = (provider: AIProviderId): ProviderAuth[] => {
+    if (!active) return [];
+    const candidates = db.getDecryptedKeyCandidates(provider, active.user, {
+      baseUrl: provider === 'custom' ? active.clientBaseUrl : undefined,
+      model: active.translationProvider === provider ? active.clientModel : undefined,
     });
-    return {
+    return candidates.map((c) => ({
       provider,
-      apiKey: creds.apiKey,
-      model: creds.model,
-      sttModel: creds.sttModel,
-      baseUrl: creds.baseUrl,
-    };
+      apiKey: c.apiKey,
+      model: c.model,
+      sttModel: c.sttModel,
+      baseUrl: c.baseUrl,
+      keyId: c.id || undefined,
+      keyScope: c.scope,
+      keyLabel: c.label,
+    }));
   };
 
   const emitFinalSegment = (params: {
@@ -114,7 +121,7 @@ export function attachWebSocketHandler(
       matchedTerms,
     };
 
-    const settings = db.getPublicSettings();
+    const settings = db.getPublicSettings(active.user);
     if (settings.saveHistoryLocally) {
       db.addSegment(segment);
     }
@@ -143,37 +150,79 @@ export function attachWebSocketHandler(
 
       const sttProviderChoice: 'gemini' | 'openai' =
         active.sttProvider === 'openai' ? 'openai' : 'gemini';
-      const sttAuth = resolveAuth(sttProviderChoice);
-      const transAuth = resolveAuth(active.translationProvider);
+      const sttCandidates = getCandidateAuthList(sttProviderChoice);
+      const transCandidates = getCandidateAuthList(active.translationProvider);
 
-      if (!sttAuth.apiKey) {
+      if (sttCandidates.length === 0) {
         send({
           type: 'status',
           level: 'warning',
-          message: `Chưa có API Key cho ${sttProviderChoice.toUpperCase()} để nghe âm thanh. Hãy nhập API Key trong Cài đặt hoặc dùng chế độ Nhận diện Giọng nói Trình duyệt.`,
+          message: `Chưa có API Key cho ${sttProviderChoice.toUpperCase()} (cả trong API User bổ sung lẫn API Quản trị mặc định).`,
         });
         return;
       }
 
-      if (!transAuth.apiKey && transAuth.provider !== 'custom') {
+      if (transCandidates.length === 0) {
         send({
           type: 'status',
           level: 'warning',
-          message: `Chưa có API Key cho ${transAuth.provider.toUpperCase()}. Hãy nhập API Key trong mục Cài đặt.`,
+          message: `Chưa có API Key cho ${active.translationProvider.toUpperCase()}. Hãy thêm API User bổ sung hoặc liên hệ Quản trị viên.`,
         });
         return;
       }
 
-      const result = await processAudioChunkPipeline({
-        sttAuth,
-        translationAuth: transAuth,
-        pcm16: combined,
-        sampleRate: active.pcmSampleRate,
-        sourceLang: active.sourceLang,
-        targetLang: active.targetLang,
-        glossaryTerms: active.glossaryTerms,
-      });
+      const sameProvider = sttProviderChoice === active.translationProvider;
 
+      const execResult = sameProvider
+        ? await executeWithKeyPoolFailover({
+            candidates: transCandidates,
+            run: (auth) =>
+              processAudioChunkPipeline({
+                sttAuth: auth,
+                translationAuth: auth,
+                pcm16: combined,
+                sampleRate: active!.pcmSampleRate,
+                sourceLang: active!.sourceLang,
+                targetLang: active!.targetLang,
+                glossaryTerms: active!.glossaryTerms,
+              }),
+            onSuccess: (keyId) => db.markApiKeySuccess(keyId),
+            onFailover: (keyId, msg, kind) => db.markApiKeyFailure(keyId, msg, kind),
+          })
+        : await executeWithKeyPoolFailover({
+            candidates: transCandidates,
+            run: async (transAuth) => {
+              const sttExec = await executeWithKeyPoolFailover({
+                candidates: sttCandidates,
+                run: (sttAuth) =>
+                  processAudioChunkPipeline({
+                    sttAuth,
+                    translationAuth: transAuth,
+                    pcm16: combined,
+                    sampleRate: active!.pcmSampleRate,
+                    sourceLang: active!.sourceLang,
+                    targetLang: active!.targetLang,
+                    glossaryTerms: active!.glossaryTerms,
+                  }),
+                onSuccess: (keyId) => db.markApiKeySuccess(keyId),
+                onFailover: (keyId, msg, kind) => db.markApiKeyFailure(keyId, msg, kind),
+              });
+              return sttExec.result;
+            },
+            onSuccess: (keyId) => db.markApiKeySuccess(keyId),
+            onFailover: (keyId, msg, kind) => db.markApiKeyFailure(keyId, msg, kind),
+          });
+
+      if (execResult.failoverCount > 0) {
+        send({
+          type: 'status',
+          level: 'info',
+          message:
+            'API Key trước đó vừa hết hạn mức — hệ thống đã tự động chuyển sang API Key dự phòng thành công!',
+        });
+      }
+
+      const result = execResult.result;
       if (result.sourceText || result.translatedText) {
         emitFinalSegment({
           sourceText: result.sourceText,
@@ -202,25 +251,28 @@ export function attachWebSocketHandler(
     }
 
     const provider = active.liveProvider;
-    const creds = db.resolveProviderCredentials(provider, {
-      apiKey: active.clientApiKeys?.[provider],
-    });
+    const allCandidates = db.getDecryptedKeyCandidates(provider, active.user);
+    const candidate = allCandidates.find((c) => !active!.liveAttemptedKeyIds.has(c.id));
 
-    if (!creds.apiKey) {
+    if (!candidate) {
       return {
         connected: false,
-        fallbackReason: `Chưa nhập API Key cho ${provider.toUpperCase()} — đang ở chế độ chờ nhập khóa hoặc dịch bằng nhận diện trình duyệt.`,
+        fallbackReason: `Chưa có API Key khả dụng cho ${provider.toUpperCase()} — hãy kiểm tra mục Cấu hình AI.`,
       };
     }
+
+    active.liveAttemptedKeyIds.add(candidate.id);
+    const sourceBadge = candidate.scope === 'user' ? 'API User bổ sung' : 'API Quản trị mặc định';
 
     const callbacks = {
       onReady: () => {
         if (!active) return;
         active.liveConnected = true;
+        if (candidate.id) db.markApiKeySuccess(candidate.id);
         send({
           type: 'status',
           level: 'info',
-          message: `Đã kết nối luồng trực tiếp ${provider === 'gemini' ? 'Gemini 4 Live Translate' : 'OpenAI Realtime'} (từ điển ${active.glossaryTerms.length} thuật ngữ).`,
+          message: `Đã kết nối luồng trực tiếp ${provider === 'gemini' ? 'Gemini 4 Live Translate' : 'OpenAI Realtime'} (${sourceBadge}, từ điển ${active.glossaryTerms.length} thuật ngữ).`,
         });
       },
       onPartial: (sourceText: string, translatedText: string) => {
@@ -255,6 +307,27 @@ export function attachWebSocketHandler(
         if (!active) return;
         active.liveConnected = false;
         active.liveBridge = null;
+
+        const failKind = classifyFailoverError(reason);
+        if (candidate.id && failKind) {
+          db.markApiKeyFailure(candidate.id, reason, failKind);
+        }
+
+        // Automatically rotate to the next available key in the pool if quota/auth error occurred!
+        const nextCandidates = db
+          .getDecryptedKeyCandidates(provider, active.user)
+          .filter((c) => !active!.liveAttemptedKeyIds.has(c.id));
+
+        if (nextCandidates.length > 0 && (failKind || reason.includes('trước khi sẵn sàng'))) {
+          send({
+            type: 'status',
+            level: 'info',
+            message: 'API Key đang dùng gặp giới hạn/lỗi kết nối — đang tự động chuyển sang API Key dự phòng tiếp theo...',
+          });
+          startLiveBridgeIfApplicable();
+          return;
+        }
+
         send({
           type: 'status',
           level: 'warning',
@@ -271,8 +344,8 @@ export function attachWebSocketHandler(
     try {
       if (provider === 'gemini') {
         active.liveBridge = createGeminiLiveBridge({
-          apiKey: creds.apiKey,
-          model: creds.liveModel || 'gemini-4-live-translate',
+          apiKey: candidate.apiKey,
+          model: candidate.liveModel || 'gemini-4-live-translate',
           sourceLang: active.sourceLang,
           targetLang: active.targetLang,
           glossaryTerms: active.glossaryTerms,
@@ -281,8 +354,8 @@ export function attachWebSocketHandler(
         });
       } else {
         active.liveBridge = createOpenAIRealtimeBridge({
-          apiKey: creds.apiKey,
-          model: creds.liveModel || 'gpt-realtime-2.1-mini',
+          apiKey: candidate.apiKey,
+          model: candidate.liveModel || 'gpt-realtime-2.1-mini',
           sourceLang: active.sourceLang,
           targetLang: active.targetLang,
           glossaryTerms: active.glossaryTerms,
@@ -341,7 +414,19 @@ export function attachWebSocketHandler(
       case 'session.start': {
         if (active) cleanupActiveSession();
 
-        const settings = db.getPublicSettings();
+        // STRICT AUTH GATE: Unauthenticated guests cannot use Admin Default API keys or start AI sessions
+        const user = msg.authToken ? db.getUserByToken(msg.authToken) : null;
+        if (!user) {
+          send({
+            type: 'status',
+            level: 'error',
+            message:
+              'Vui lòng đăng nhập tài khoản để bắt đầu phiên dịch AI. Người dùng chưa đăng nhập không được phép sử dụng API Quản trị mặc định.',
+          });
+          return;
+        }
+
+        const settings = db.getPublicSettings(user);
         const engineMode = msg.engineMode || settings.engineMode;
         const liveProvider = msg.liveProvider || settings.liveProvider;
         const sttProvider = msg.sttProvider || settings.sttProvider;
@@ -383,6 +468,7 @@ export function attachWebSocketHandler(
         active = {
           sessionId,
           roomCode: room.roomCode,
+          user,
           mode: msg.mode,
           sourceLang: msg.sourceLang,
           targetLang: msg.targetLang,
@@ -392,12 +478,12 @@ export function attachWebSocketHandler(
           translationProvider,
           enableTts: msg.enableTts,
           glossaryTerms,
-          clientApiKeys: msg.clientApiKeys,
           clientBaseUrl: msg.clientBaseUrl,
           clientModel: msg.clientModel,
           sequence: 0,
           liveBridge: null,
           liveConnected: false,
+          liveAttemptedKeyIds: new Set<string>(),
           pcmBuffers: [],
           pcmSampleRate: 16000,
           pcmBytesQueued: 0,
@@ -412,11 +498,11 @@ export function attachWebSocketHandler(
         active.flushInterval = setInterval(() => {
           if (!active || active.liveConnected || active.pcmBuffers.length === 0) return;
           const elapsedSinceVoice = Date.now() - active.lastVoiceAt;
-          const fourSecondsBytes = active.pcmSampleRate * 2 * 4.2;
-          if (active.pcmBytesQueued >= fourSecondsBytes || elapsedSinceVoice > 1300) {
+          const threeHalfSecondsBytes = active.pcmSampleRate * 2 * 3.5;
+          if (active.pcmBytesQueued >= threeHalfSecondsBytes || elapsedSinceVoice > 1200) {
             void flushBufferedAudio(false);
           }
-        }, 650);
+        }, 600);
 
         send({
           type: 'session.ready',
@@ -442,6 +528,7 @@ export function attachWebSocketHandler(
           active.liveBridge.close();
           active.liveBridge = null;
           active.liveConnected = false;
+          active.liveAttemptedKeyIds.clear();
           startLiveBridgeIfApplicable();
         }
         send({
@@ -479,7 +566,7 @@ export function attachWebSocketHandler(
           send({
             type: 'status',
             level: 'warning',
-            message: 'Hãy bấm "Bắt đầu phiên dịch" trước khi gửi nội dung dịch.',
+            message: 'Hãy đăng nhập và bấm "Bắt đầu phiên dịch" trước khi gửi nội dung dịch.',
           });
           return;
         }
@@ -502,55 +589,48 @@ export function attachWebSocketHandler(
         }
 
         const providerToUse: AIProviderId = active.translationProvider;
-        const auth = resolveAuth(providerToUse);
+        const candidates = getCandidateAuthList(providerToUse);
 
-        if (!auth.apiKey && auth.provider !== 'custom') {
-          // Helpful offline/demo glossary-only preview when no API key is configured yet
-          const matched = matchGlossaryTerms({
-            sourceText: msg.text,
-            translatedText: '',
-            sourceLang,
-            targetLang,
-            terms: active.glossaryTerms,
-          });
-          let preview = msg.text;
-          for (const m of matched) {
-            const from = sourceLang === 'vi' ? m.vietnameseTerm : m.sourceTerm;
-            const to = sourceLang === 'vi' ? m.sourceTerm : m.vietnameseTerm;
-            preview = preview.replace(new RegExp(from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), to);
-          }
-          emitFinalSegment({
-            sourceText: msg.text,
-            translatedText: `[Chế độ thử chưa có API Key ${providerToUse.toUpperCase()}] ${preview}`,
-            sourceLang,
-            targetLang,
-            providerUsed: providerToUse,
-            latencyMs: 5,
-            speakerLabel: msg.speakerLabel,
-          });
+        if (candidates.length === 0) {
           send({
             type: 'status',
             level: 'warning',
-            message: `Chưa có API Key cho ${providerToUse.toUpperCase()}. Đang dùng khớp từ điển nội bộ — hãy nhập API Key trong Cài đặt để dịch AI đầy đủ.`,
+            message: `Chưa có API Key cho ${providerToUse.toUpperCase()} (cả trong API User bổ sung lẫn API Quản trị mặc định). Hãy thêm API Key trong mục Cấu hình AI.`,
           });
           return;
         }
 
         try {
-          const result = await translateMedicalText({
-            auth,
-            text: msg.text,
-            sourceLang,
-            targetLang,
-            glossaryTerms: active.glossaryTerms,
+          const execRes = await executeWithKeyPoolFailover({
+            candidates,
+            run: (auth) =>
+              translateMedicalText({
+                auth,
+                text: msg.text,
+                sourceLang,
+                targetLang,
+                glossaryTerms: active!.glossaryTerms,
+              }),
+            onSuccess: (keyId) => db.markApiKeySuccess(keyId),
+            onFailover: (keyId, errMsg, kind) => db.markApiKeyFailure(keyId, errMsg, kind),
           });
+
+          if (execRes.failoverCount > 0) {
+            send({
+              type: 'status',
+              level: 'info',
+              message:
+                'API Key vừa hết hạn mức — đã tự động chuyển sang API Key dự phòng tiếp theo.',
+            });
+          }
+
           emitFinalSegment({
             sourceText: msg.text,
-            translatedText: result.translatedText,
+            translatedText: execRes.result.translatedText,
             sourceLang,
             targetLang,
             providerUsed: providerToUse,
-            latencyMs: result.latencyMs,
+            latencyMs: execRes.result.latencyMs,
             speakerLabel: msg.speakerLabel,
           });
         } catch (err) {

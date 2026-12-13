@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildMedicalSystemInstruction,
+  classifyFailoverError,
   matchGlossaryTerms,
   normalizeGeminiModel,
   SEED_GLOSSARY_TERMS,
@@ -71,4 +72,12 @@ test('normalizeGeminiModel upgrades retired Gemini 2.x/3.5-flash IDs to active m
   assert.equal(normalizeGeminiModel('gemini-3.5-flash'), 'gemini-3.6-flash');
   assert.equal(normalizeGeminiModel('gemini-3.8-flash'), 'gemini-3.8-flash');
   assert.equal(normalizeGeminiModel(''), 'gemini-3.5-flash-lite');
+});
+
+test('classifyFailoverError distinguishes quota/rate-limit vs invalid key vs normal errors', () => {
+  assert.equal(classifyFailoverError('Gemini API lỗi (429): RESOURCE_EXHAUSTED quota exceeded'), 'cooldown');
+  assert.equal(classifyFailoverError('OPENAI API lỗi (429): You exceeded your current quota'), 'cooldown');
+  assert.equal(classifyFailoverError('Gemini API lỗi (401): API key not valid'), 'error');
+  assert.equal(classifyFailoverError('CLAUDE API lỗi (403): invalid_api_key'), 'error');
+  assert.equal(classifyFailoverError('Network timeout DNS failed'), null);
 });

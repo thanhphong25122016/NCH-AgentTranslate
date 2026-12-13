@@ -1,12 +1,16 @@
 import {
   AI_PROVIDER_CATALOG,
   buildMedicalSystemInstruction,
+  classifyFailoverError,
   LANGUAGES,
   matchGlossaryTerms,
   normalizeGeminiModel,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
   type AIProviderId,
+  type ApiKeyHealthStatus,
+  type ApiKeyPoolOverview,
+  type ApiKeyScope,
   type AppSettings,
   type AuthSessionResponse,
   type AuthStatusResponse,
@@ -17,8 +21,10 @@ import {
   type GlossaryContribution,
   type GlossaryTerm,
   type LanguageCode,
+  type ManagedApiKey,
   type MatchedGlossaryTerm,
   type ProviderConfigStatus,
+  type ProviderPoolCount,
   type SessionMode,
   type TranscriptSegment,
   type UserAccount,
@@ -37,6 +43,26 @@ interface StoredLocalSession {
   token: string;
   userId: string;
   expiresAt: string;
+}
+
+interface StoredLocalApiKey {
+  id: string;
+  scope: ApiKeyScope;
+  ownerUserId?: string;
+  provider: AIProviderId;
+  label: string;
+  /** Stored obfuscated in localStorage; NEVER displayed to non-admin users for admin scope */
+  secret: string;
+  model?: string;
+  baseUrl?: string;
+  enabled: boolean;
+  priority: number;
+  status: ApiKeyHealthStatus;
+  cooldownUntil?: string;
+  lastError?: string;
+  lastUsedAt?: string;
+  usageCount: number;
+  createdAt: string;
 }
 
 interface StandaloneProviderSecret {
@@ -196,6 +222,133 @@ async function ensureSeeded(): Promise<void> {
   if (!settings) {
     writeJson('settings', createDefaultSettings());
   }
+
+  // Migrate any legacy single-key settings into the 2-tier Admin Default Key Pool
+  const currentSettings = getSettingsDoc();
+  const storedKeys = readJson<StoredLocalApiKey[]>('api_keys', []);
+  let migrated = false;
+  for (const id of Object.keys(AI_PROVIDER_CATALOG) as AIProviderId[]) {
+    const legacyKey = currentSettings.providers[id]?.apiKey?.trim();
+    if (!legacyKey) continue;
+    const hasAdmin = storedKeys.some((k) => k.scope === 'admin' && k.provider === id);
+    if (!hasAdmin) {
+      storedKeys.push({
+        id: uid(),
+        scope: 'admin',
+        provider: id,
+        label: `${AI_PROVIDER_CATALOG[id].name} Quản trị #1`,
+        secret: obfuscateLocalSecret(legacyKey),
+        model: currentSettings.providers[id].model,
+        baseUrl: currentSettings.providers[id].baseUrl,
+        enabled: true,
+        priority: 0,
+        status: 'active',
+        usageCount: 0,
+        createdAt: now,
+      });
+      migrated = true;
+    }
+    delete currentSettings.providers[id].apiKey;
+  }
+  if (migrated) {
+    writeJson('api_keys', storedKeys);
+    writeJson('settings', currentSettings);
+  }
+}
+
+function obfuscateLocalSecret(raw: string): string {
+  try {
+    const bytes = new TextEncoder().encode(raw.trim());
+    const xored = bytes.map((b, i) => b ^ ((73 + i * 19) & 0xff));
+    let bin = '';
+    for (let i = 0; i < xored.length; i++) bin += String.fromCharCode(xored[i]);
+    return `v1:${btoa(bin)}`;
+  } catch {
+    return raw.trim();
+  }
+}
+
+function deobfuscateLocalSecret(stored: string): string {
+  if (!stored) return '';
+  if (!stored.startsWith('v1:')) return stored.trim();
+  try {
+    const bin = atob(stored.slice(3));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) ^ ((73 + i * 19) & 0xff);
+    return new TextDecoder().decode(out).trim();
+  } catch {
+    return '';
+  }
+}
+
+function readLocalApiKeysWithCooldownReset(): StoredLocalApiKey[] {
+  const keys = readJson<StoredLocalApiKey[]>('api_keys', []);
+  const nowIso = new Date().toISOString();
+  let changed = false;
+  for (const k of keys) {
+    if (k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil <= nowIso) {
+      k.status = 'active';
+      delete k.cooldownUntil;
+      changed = true;
+    }
+  }
+  if (changed) writeJson('api_keys', keys);
+  return keys;
+}
+
+function toManagedApiKey(k: StoredLocalApiKey, includeMasked: boolean): ManagedApiKey {
+  const raw = includeMasked ? deobfuscateLocalSecret(k.secret) : '';
+  return {
+    id: k.id,
+    scope: k.scope,
+    ownerUserId: k.ownerUserId,
+    provider: k.provider,
+    label: k.label,
+    maskedKey: includeMasked && raw ? maskKey(raw) : '',
+    model: k.model,
+    baseUrl: k.baseUrl,
+    enabled: k.enabled,
+    priority: k.priority,
+    status: k.status,
+    cooldownUntil: k.cooldownUntil,
+    lastError: k.lastError,
+    lastUsedAt: k.lastUsedAt,
+    usageCount: k.usageCount,
+    createdAt: k.createdAt,
+  };
+}
+
+export function markStandaloneKeySuccess(keyId?: string): void {
+  if (!keyId) return;
+  const keys = readJson<StoredLocalApiKey[]>('api_keys', []);
+  const idx = keys.findIndex((k) => k.id === keyId);
+  if (idx < 0) return;
+  keys[idx].status = 'active';
+  delete keys[idx].cooldownUntil;
+  delete keys[idx].lastError;
+  keys[idx].lastUsedAt = new Date().toISOString();
+  keys[idx].usageCount = (keys[idx].usageCount || 0) + 1;
+  writeJson('api_keys', keys);
+}
+
+export function markStandaloneKeyFailure(
+  keyId: string | undefined,
+  errorMessage: string,
+  kind: 'cooldown' | 'error',
+  cooldownMinutes = 15
+): void {
+  if (!keyId) return;
+  const keys = readJson<StoredLocalApiKey[]>('api_keys', []);
+  const idx = keys.findIndex((k) => k.id === keyId);
+  if (idx < 0) return;
+  keys[idx].status = kind;
+  keys[idx].lastError = errorMessage.slice(0, 260);
+  if (kind === 'cooldown') {
+    keys[idx].cooldownUntil = new Date(Date.now() + cooldownMinutes * 60 * 1000).toISOString();
+  } else {
+    delete keys[idx].cooldownUntil;
+  }
+  writeJson('api_keys', keys);
 }
 
 function stripPassword(u: StoredLocalUser): UserAccount {
@@ -292,23 +445,113 @@ export interface DirectProviderCreds {
   model: string;
   liveModel?: string;
   baseUrl?: string;
+  keyId?: string;
+  keyScope?: ApiKeyScope;
+  keyLabel?: string;
 }
 
-export async function resolveStandaloneProviderCreds(
+/**
+ * Resolves the ordered multi-key candidate pool (User Pool -> Admin Pool) for a logged-in user.
+ * Unauthenticated guests strictly receive an empty array (cannot use Admin keys or add User keys).
+ */
+export async function resolveStandaloneKeyCandidates(
+  token: string,
   provider: AIProviderId,
-  clientKeys?: Partial<Record<AIProviderId, string>>
-): Promise<DirectProviderCreds> {
+  overrides?: { model?: string; baseUrl?: string }
+): Promise<DirectProviderCreds[]> {
   await ensureSeeded();
+  const user = await standaloneStore.getUserByToken(token);
+  if (!user) return [];
+
   const doc = getSettingsDoc();
-  const p = doc.providers[provider];
-  const key = (clientKeys?.[provider] || p.apiKey || '').trim();
-  return {
-    provider,
-    apiKey: key,
-    model: p.model,
-    liveModel: p.liveModel,
-    baseUrl: p.baseUrl,
+  const pDoc = doc.providers[provider];
+  const allKeys = readLocalApiKeysWithCooldownReset();
+
+  const sortByPriority = (a: StoredLocalApiKey, b: StoredLocalApiKey) =>
+    a.priority - b.priority || a.createdAt.localeCompare(b.createdAt);
+
+  const userKeys = allKeys
+    .filter((k) => k.scope === 'user' && k.ownerUserId === user.id && k.provider === provider && k.enabled)
+    .sort(sortByPriority);
+  const adminKeys = allKeys
+    .filter((k) => k.scope === 'admin' && k.provider === provider && k.enabled)
+    .sort(sortByPriority);
+
+  const toCreds = (k: StoredLocalApiKey): DirectProviderCreds | null => {
+    const apiKey = deobfuscateLocalSecret(k.secret);
+    if (!apiKey && provider !== 'custom') return null;
+    const rawModel = overrides?.model?.trim() || k.model || pDoc.model;
+    return {
+      provider,
+      apiKey,
+      model: provider === 'gemini' ? normalizeGeminiModel(rawModel) : rawModel,
+      liveModel: pDoc.liveModel,
+      baseUrl: overrides?.baseUrl?.trim() || k.baseUrl || pDoc.baseUrl,
+      keyId: k.id,
+      keyScope: k.scope,
+      keyLabel: k.label,
+    };
   };
+
+  const ordered = [
+    ...userKeys.filter((k) => k.status === 'active'),
+    ...adminKeys.filter((k) => k.status === 'active'),
+    ...userKeys
+      .filter((k) => k.status === 'cooldown')
+      .sort((a, b) => (a.cooldownUntil ?? '').localeCompare(b.cooldownUntil ?? '')),
+    ...adminKeys
+      .filter((k) => k.status === 'cooldown')
+      .sort((a, b) => (a.cooldownUntil ?? '').localeCompare(b.cooldownUntil ?? '')),
+  ]
+    .map(toCreds)
+    .filter((c): c is DirectProviderCreds => c !== null);
+
+  if (ordered.length === 0 && provider === 'custom') {
+    return [
+      {
+        provider: 'custom',
+        apiKey: '',
+        model: overrides?.model?.trim() || pDoc.model,
+        baseUrl: overrides?.baseUrl?.trim() || pDoc.baseUrl,
+        keyScope: 'admin',
+        keyLabel: 'Máy chủ AI nội bộ (Custom)',
+      },
+    ];
+  }
+
+  return ordered;
+}
+
+export async function executeStandaloneWithFailover<T>(params: {
+  candidates: DirectProviderCreds[];
+  run: (creds: DirectProviderCreds) => Promise<T>;
+}): Promise<{ result: T; usedScope?: ApiKeyScope; failoverCount: number }> {
+  if (params.candidates.length === 0) {
+    throw new Error('Chưa có API Key khả dụng cho hãng AI đang chọn.');
+  }
+
+  let lastError: Error | null = null;
+  let failoverCount = 0;
+
+  for (let i = 0; i < params.candidates.length; i++) {
+    const c = params.candidates[i];
+    try {
+      const result = await params.run(c);
+      markStandaloneKeySuccess(c.keyId);
+      return { result, usedScope: c.keyScope, failoverCount };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastError = err instanceof Error ? err : new Error(msg);
+      const kind = classifyFailoverError(msg);
+      if (kind) markStandaloneKeyFailure(c.keyId, msg, kind);
+      if (kind && i + 1 < params.candidates.length) {
+        failoverCount += 1;
+        continue;
+      }
+      throw lastError;
+    }
+  }
+  throw lastError ?? new Error('Tất cả API Key đều không thể kết nối.');
 }
 
 export async function callDirectBrowserAI(
@@ -919,17 +1162,52 @@ export const standaloneStore = {
     return { ok: true };
   },
 
-  async getSettings(): Promise<AppSettings> {
+  async requireAuth(token: string): Promise<UserAccount> {
+    const user = await this.getUserByToken(token);
+    if (!user) {
+      throw new Error(
+        'Vui lòng đăng nhập tài khoản để sử dụng phiên dịch AI và quản lý API Key. Tài khoản chưa đăng nhập không được phép dùng API Quản trị mặc định.'
+      );
+    }
+    return user;
+  },
+
+  async getSettings(token = ''): Promise<AppSettings> {
     await ensureSeeded();
+    const user = token ? await this.getUserByToken(token) : null;
+    const isAdmin = user?.role === 'admin';
+    const isLoggedIn = Boolean(user);
     const doc = getSettingsDoc();
+    const allKeys = isLoggedIn ? readLocalApiKeysWithCooldownReset() : [];
+
     const providers = {} as Record<AIProviderId, ProviderConfigStatus>;
     for (const id of Object.keys(AI_PROVIDER_CATALOG) as AIProviderId[]) {
       const p = doc.providers[id];
-      const hasKey = Boolean(p.apiKey?.trim());
+      const pAdmin = allKeys.filter((k) => k.scope === 'admin' && k.provider === id && k.enabled);
+      const pUser = user
+        ? allKeys.filter(
+            (k) => k.scope === 'user' && k.ownerUserId === user.id && k.provider === id && k.enabled
+          )
+        : [];
+      const maskedKey =
+        isAdmin && pAdmin.length > 0
+          ? maskKey(deobfuscateLocalSecret(pAdmin[0].secret))
+          : undefined;
+      const effectiveSource: 'user' | 'admin' | 'none' = !isLoggedIn
+        ? 'none'
+        : pUser.length > 0
+          ? 'user'
+          : pAdmin.length > 0
+            ? 'admin'
+            : 'none';
+
       providers[id] = {
         provider: id,
-        hasServerKey: hasKey,
-        maskedKey: hasKey ? maskKey(p.apiKey!) : undefined,
+        hasServerKey: isLoggedIn && pAdmin.length > 0,
+        maskedKey,
+        adminKeyCount: isLoggedIn ? pAdmin.length : 0,
+        userKeyCount: isLoggedIn ? pUser.length : 0,
+        effectiveSource,
         model: p.model,
         liveModel: p.liveModel,
         sttModel: p.sttModel,
@@ -953,8 +1231,9 @@ export const standaloneStore = {
     };
   },
 
-  async updateSettings(patch: Record<string, unknown>): Promise<AppSettings> {
+  async updateSettings(token: string, patch: Record<string, unknown>): Promise<AppSettings> {
     await ensureSeeded();
+    const user = await this.requireAuth(token);
     const doc = getSettingsDoc();
     const p = patch as Partial<StandaloneSettingsDoc> & {
       providerUpdates?: Partial<
@@ -980,9 +1259,24 @@ export const standaloneStore = {
         { apiKey?: string | null; model?: string; baseUrl?: string } | undefined,
       ][]) {
         if (!upd || !doc.providers[id]) continue;
-        if (upd.apiKey === null) delete doc.providers[id].apiKey;
-        else if (typeof upd.apiKey === 'string' && upd.apiKey.trim()) {
-          doc.providers[id].apiKey = upd.apiKey.trim();
+        if ('apiKey' in upd) {
+          if (user.role !== 'admin') {
+            throw new Error('Chỉ Quản trị viên mới được phép thay đổi API Quản trị mặc định.');
+          }
+          if (upd.apiKey === null) {
+            const kept = readJson<StoredLocalApiKey[]>('api_keys', []).filter(
+              (k) => !(k.scope === 'admin' && k.provider === id)
+            );
+            writeJson('api_keys', kept);
+          } else if (typeof upd.apiKey === 'string' && upd.apiKey.trim()) {
+            await this.addApiKey(token, {
+              scope: 'admin',
+              provider: id,
+              apiKey: upd.apiKey.trim(),
+              model: upd.model || doc.providers[id].model,
+              baseUrl: upd.baseUrl || doc.providers[id].baseUrl,
+            });
+          }
         }
         if (upd.model?.trim()) {
           doc.providers[id].model =
@@ -992,36 +1286,296 @@ export const standaloneStore = {
       }
     }
     writeJson('settings', doc);
-    return this.getSettings();
+    return this.getSettings(token);
   },
 
-  async testProvider(payload: {
-    provider: AIProviderId;
-    apiKey?: string;
-    model?: string;
-    baseUrl?: string;
-  }): Promise<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }> {
+  async listApiKeys(token: string): Promise<ApiKeyPoolOverview> {
+    await ensureSeeded();
+    const user = await this.requireAuth(token);
+    const allKeys = readLocalApiKeysWithCooldownReset();
+    const sortByPriority = (a: StoredLocalApiKey, b: StoredLocalApiKey) =>
+      a.provider.localeCompare(b.provider) ||
+      a.priority - b.priority ||
+      a.createdAt.localeCompare(b.createdAt);
+
+    const adminRaw = allKeys.filter((k) => k.scope === 'admin').sort(sortByPriority);
+    const userRaw = allKeys
+      .filter((k) => k.scope === 'user' && k.ownerUserId === user.id)
+      .sort(sortByPriority);
+
+    const adminProviderCounts = {} as Record<AIProviderId, ProviderPoolCount>;
+    const effectiveSourceByProvider = {} as Record<AIProviderId, 'user' | 'admin' | 'none'>;
+
+    for (const pid of Object.keys(AI_PROVIDER_CATALOG) as AIProviderId[]) {
+      const pAdmin = adminRaw.filter((k) => k.provider === pid && k.enabled);
+      const pUser = userRaw.filter((k) => k.provider === pid && k.enabled);
+      adminProviderCounts[pid] = {
+        total: pAdmin.length,
+        active: pAdmin.filter((k) => k.status === 'active').length,
+        cooldown: pAdmin.filter((k) => k.status === 'cooldown').length,
+      };
+      effectiveSourceByProvider[pid] =
+        pUser.length > 0 ? 'user' : pAdmin.length > 0 ? 'admin' : 'none';
+    }
+
+    return {
+      // Strictly hide admin key records from non-admin users!
+      adminKeys: user.role === 'admin' ? adminRaw.map((k) => toManagedApiKey(k, true)) : [],
+      adminProviderCounts,
+      userKeys: userRaw.map((k) => toManagedApiKey(k, true)),
+      effectiveSourceByProvider,
+    };
+  },
+
+  async addApiKey(
+    token: string,
+    payload: {
+      scope: ApiKeyScope;
+      provider: AIProviderId;
+      label?: string;
+      apiKey: string;
+      model?: string;
+      baseUrl?: string;
+    }
+  ): Promise<ManagedApiKey> {
+    await ensureSeeded();
+    const user = await this.requireAuth(token);
+    const scope: ApiKeyScope = payload.scope === 'admin' ? 'admin' : 'user';
+    if (scope === 'admin' && user.role !== 'admin') {
+      throw new Error('Chỉ Quản trị viên mới có quyền thêm API Quản trị mặc định.');
+    }
+    const cleanKey = (payload.apiKey ?? '').trim();
+    if (!cleanKey && payload.provider !== 'custom') {
+      throw new Error('Vui lòng dán API Key hợp lệ.');
+    }
+
+    const keys = readJson<StoredLocalApiKey[]>('api_keys', []);
+    const sameBucket = keys.filter(
+      (k) =>
+        k.scope === scope &&
+        k.provider === payload.provider &&
+        (scope === 'admin' || k.ownerUserId === user.id)
+    );
+    const nextPriority = sameBucket.reduce((m, k) => Math.max(m, k.priority), -1) + 1;
+    const nextNum = sameBucket.length + 1;
+    const defaultLabel =
+      scope === 'admin'
+        ? `${AI_PROVIDER_CATALOG[payload.provider].name} Quản trị #${nextNum}`
+        : `${AI_PROVIDER_CATALOG[payload.provider].name} Cá nhân #${nextNum}`;
+
+    const created: StoredLocalApiKey = {
+      id: uid(),
+      scope,
+      ownerUserId: scope === 'user' ? user.id : undefined,
+      provider: payload.provider,
+      label: payload.label?.trim() || defaultLabel,
+      secret: cleanKey ? obfuscateLocalSecret(cleanKey) : '',
+      model: payload.model?.trim()
+        ? payload.provider === 'gemini'
+          ? normalizeGeminiModel(payload.model)
+          : payload.model.trim()
+        : undefined,
+      baseUrl: payload.baseUrl?.trim() || undefined,
+      enabled: true,
+      priority: nextPriority,
+      status: 'active',
+      usageCount: 0,
+      createdAt: new Date().toISOString(),
+    };
+    keys.push(created);
+    writeJson('api_keys', keys);
+    return toManagedApiKey(created, true);
+  },
+
+  async updateApiKey(
+    token: string,
+    id: string,
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      model?: string | null;
+      baseUrl?: string | null;
+      priority?: number;
+      resetStatus?: boolean;
+    }
+  ): Promise<ManagedApiKey> {
+    await ensureSeeded();
+    const user = await this.requireAuth(token);
+    const keys = readJson<StoredLocalApiKey[]>('api_keys', []);
+    const idx = keys.findIndex((k) => k.id === id);
+    if (idx < 0) throw new Error('Không tìm thấy API Key.');
+    const cur = keys[idx];
+    if (cur.scope === 'admin' && user.role !== 'admin') {
+      throw new Error('Chỉ Quản trị viên mới có quyền chỉnh sửa API Quản trị mặc định.');
+    }
+    if (cur.scope === 'user' && cur.ownerUserId !== user.id) {
+      throw new Error('Bạn không có quyền chỉnh sửa API Key của người dùng khác.');
+    }
+    if (patch.label?.trim()) cur.label = patch.label.trim();
+    if (typeof patch.enabled === 'boolean') cur.enabled = patch.enabled;
+    if (typeof patch.priority === 'number') cur.priority = patch.priority;
+    if (patch.model !== undefined) {
+      const clean = (patch.model ?? '').trim();
+      cur.model = clean
+        ? cur.provider === 'gemini'
+          ? normalizeGeminiModel(clean)
+          : clean
+        : undefined;
+    }
+    if (patch.baseUrl !== undefined) {
+      cur.baseUrl = patch.baseUrl?.trim() || undefined;
+    }
+    if (patch.resetStatus) {
+      cur.status = 'active';
+      delete cur.cooldownUntil;
+      delete cur.lastError;
+    }
+    keys[idx] = cur;
+    writeJson('api_keys', keys);
+    return toManagedApiKey(cur, true);
+  },
+
+  async deleteApiKey(token: string, id: string): Promise<{ ok: boolean }> {
+    await ensureSeeded();
+    const user = await this.requireAuth(token);
+    const keys = readJson<StoredLocalApiKey[]>('api_keys', []);
+    const found = keys.find((k) => k.id === id);
+    if (!found) throw new Error('Không tìm thấy API Key.');
+    if (found.scope === 'admin' && user.role !== 'admin') {
+      throw new Error('Chỉ Quản trị viên mới có quyền xóa API Quản trị mặc định.');
+    }
+    if (found.scope === 'user' && found.ownerUserId !== user.id) {
+      throw new Error('Bạn không có quyền xóa API Key của người dùng khác.');
+    }
+    writeJson(
+      'api_keys',
+      keys.filter((k) => k.id !== id)
+    );
+    return { ok: true };
+  },
+
+  async testApiKeyById(
+    token: string,
+    id: string
+  ): Promise<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }> {
+    await ensureSeeded();
+    const user = await this.requireAuth(token);
+    const keys = readLocalApiKeysWithCooldownReset();
+    const found = keys.find((k) => k.id === id);
+    if (!found) throw new Error('Không tìm thấy API Key.');
+    if (found.scope === 'admin' && user.role !== 'admin') {
+      throw new Error('Chỉ Quản trị viên mới có quyền kiểm tra từng API Quản trị mặc định.');
+    }
+    if (found.scope === 'user' && found.ownerUserId !== user.id) {
+      throw new Error('Bạn không có quyền kiểm tra API Key của người dùng khác.');
+    }
+
+    const doc = getSettingsDoc();
+    const pDoc = doc.providers[found.provider];
+    const model =
+      found.provider === 'gemini'
+        ? normalizeGeminiModel(found.model || pDoc.model)
+        : (found.model || pDoc.model);
     const started = Date.now();
     try {
-      const creds = await resolveStandaloneProviderCreds(
-        payload.provider,
-        payload.apiKey ? { [payload.provider]: payload.apiKey } : undefined
-      );
-      if (payload.model) {
-        creds.model =
-          payload.provider === 'gemini' ? normalizeGeminiModel(payload.model) : payload.model;
-      }
-      if (payload.baseUrl) creds.baseUrl = payload.baseUrl;
       const reply = await callDirectBrowserAI(
-        creds,
+        {
+          provider: found.provider,
+          apiKey: deobfuscateLocalSecret(found.secret),
+          model,
+          baseUrl: found.baseUrl || pDoc.baseUrl,
+        },
         'You are a concise medical translator. Reply in Vietnamese only.',
         'Translate strictly to Vietnamese: Tetralogy of Fallot'
       );
+      markStandaloneKeySuccess(found.id);
       return {
         ok: true,
         latencyMs: Date.now() - started,
-        message: `Kết nối trực tiếp ${AI_PROVIDER_CATALOG[payload.provider].name} (${creds.model}) thành công!`,
+        message: `Kết nối "${found.label}" (${model}) thành công!`,
         sampleReply: reply,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi kết nối AI';
+      const kind = classifyFailoverError(msg);
+      if (kind) markStandaloneKeyFailure(found.id, msg, kind);
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        message: msg,
+      };
+    }
+  },
+
+  async testProvider(
+    token: string,
+    payload: {
+      provider: AIProviderId;
+      apiKey?: string;
+      model?: string;
+      baseUrl?: string;
+    }
+  ): Promise<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }> {
+    await ensureSeeded();
+    await this.requireAuth(token);
+    const started = Date.now();
+    try {
+      const doc = getSettingsDoc();
+      const pDoc = doc.providers[payload.provider];
+
+      if (payload.apiKey?.trim()) {
+        const model =
+          payload.provider === 'gemini'
+            ? normalizeGeminiModel(payload.model || pDoc.model)
+            : (payload.model || pDoc.model);
+        const reply = await callDirectBrowserAI(
+          {
+            provider: payload.provider,
+            apiKey: payload.apiKey.trim(),
+            model,
+            baseUrl: payload.baseUrl || pDoc.baseUrl,
+          },
+          'You are a concise medical translator. Reply in Vietnamese only.',
+          'Translate strictly to Vietnamese: Tetralogy of Fallot'
+        );
+        return {
+          ok: true,
+          latencyMs: Date.now() - started,
+          message: `Kết nối trực tiếp ${AI_PROVIDER_CATALOG[payload.provider].name} (${model}) thành công!`,
+          sampleReply: reply,
+        };
+      }
+
+      const candidates = await resolveStandaloneKeyCandidates(token, payload.provider, {
+        model: payload.model,
+        baseUrl: payload.baseUrl,
+      });
+      if (candidates.length === 0) {
+        return {
+          ok: false,
+          latencyMs: 0,
+          message: `Chưa có API Key khả dụng cho ${AI_PROVIDER_CATALOG[payload.provider].name}.`,
+        };
+      }
+
+      const execRes = await executeStandaloneWithFailover({
+        candidates,
+        run: (creds) =>
+          callDirectBrowserAI(
+            creds,
+            'You are a concise medical translator. Reply in Vietnamese only.',
+            'Translate strictly to Vietnamese: Tetralogy of Fallot'
+          ),
+      });
+      const sourceText =
+        execRes.usedScope === 'user' ? 'API User bổ sung' : 'API Quản trị mặc định';
+      return {
+        ok: true,
+        latencyMs: Date.now() - started,
+        message: `Kết nối ${AI_PROVIDER_CATALOG[payload.provider].name} thành công! (Nguồn: ${sourceText}${
+          execRes.failoverCount > 0 ? `, tự chuyển ${execRes.failoverCount} lần` : ''
+        })`,
+        sampleReply: execRes.result,
       };
     } catch (err) {
       return {
@@ -1416,26 +1970,34 @@ export const standaloneStore = {
   },
 
   async summarizeSession(
+    token: string,
     id: string,
-    provider?: AIProviderId,
-    clientApiKey?: string
+    provider?: AIProviderId
   ): Promise<{ summaryMarkdown: string; provider: AIProviderId }> {
+    await this.requireAuth(token);
     const { session, segments } = this.getSession(id);
-    const settings = await this.getSettings();
+    const settings = await this.getSettings(token);
     const chosen = provider || settings.summaryProvider || 'gemini';
-    const creds = await resolveStandaloneProviderCreds(
-      chosen,
-      clientApiKey ? { [chosen]: clientApiKey } : undefined
-    );
+    const candidates = await resolveStandaloneKeyCandidates(token, chosen);
+    if (candidates.length === 0) {
+      throw new Error(
+        `Chưa có API Key khả dụng cho ${AI_PROVIDER_CATALOG[chosen].name} (cả API User bổ sung lẫn API Quản trị mặc định).`
+      );
+    }
     const transcriptText = segments
       .map((s) => `[${new Date(s.timestampMs).toTimeString().slice(0, 8)}] ${s.translatedText}`)
       .join('\n')
       .slice(0, 20000);
-    const summary = await callDirectBrowserAI(
-      creds,
-      'Bạn là thư ký khoa học Y khoa Nhi khoa. Hãy tóm tắt ngắn gọn biên bản hội thảo bằng tiếng Việt theo 4 mục: 1. Chủ đề chính, 2. Điểm lâm sàng nổi bật, 3. Thuật ngữ/Phác đồ, 4. Kết luận.',
-      `Hội thảo: ${session.title}\n\n${transcriptText}`
-    );
+    const execRes = await executeStandaloneWithFailover({
+      candidates,
+      run: (creds) =>
+        callDirectBrowserAI(
+          creds,
+          'Bạn là thư ký khoa học Y khoa Nhi khoa. Hãy tóm tắt ngắn gọn biên bản hội thảo bằng tiếng Việt theo 4 mục: 1. Chủ đề chính, 2. Điểm lâm sàng nổi bật, 3. Thuật ngữ/Phác đồ, 4. Kết luận.',
+          `Hội thảo: ${session.title}\n\n${transcriptText}`
+        ),
+    });
+    const summary = execRes.result;
     const sessions = readJson<ConferenceSession[]>('sessions', []);
     const idx = sessions.findIndex((s) => s.id === id);
     if (idx >= 0) {
@@ -1496,36 +2058,27 @@ export const standaloneStore = {
   },
 
   async translateLocalText(params: {
+    token: string;
     text: string;
     sourceLang: LanguageCode;
     targetLang: LanguageCode;
     provider: AIProviderId;
-    clientKeys?: Partial<Record<AIProviderId, string>>;
     terms: GlossaryTerm[];
-  }): Promise<{ translatedText: string; latencyMs: number; matchedTerms: MatchedGlossaryTerm[]; usedDemoFallback: boolean }> {
+  }): Promise<{
+    translatedText: string;
+    latencyMs: number;
+    matchedTerms: MatchedGlossaryTerm[];
+    failoverCount: number;
+    usedScope?: ApiKeyScope;
+  }> {
+    await this.requireAuth(params.token);
     const startedAt = Date.now();
-    const creds = await resolveStandaloneProviderCreds(params.provider, params.clientKeys);
+    const candidates = await resolveStandaloneKeyCandidates(params.token, params.provider);
 
-    if (!creds.apiKey && creds.provider !== 'custom') {
-      const matchedTerms = matchGlossaryTerms({
-        sourceText: params.text,
-        translatedText: '',
-        sourceLang: params.sourceLang,
-        targetLang: params.targetLang,
-        terms: params.terms,
-      });
-      let preview = params.text;
-      for (const m of matchedTerms) {
-        const from = params.sourceLang === 'vi' ? m.vietnameseTerm : m.sourceTerm;
-        const to = params.sourceLang === 'vi' ? m.sourceTerm : m.vietnameseTerm;
-        preview = preview.replace(new RegExp(from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), to);
-      }
-      return {
-        translatedText: `[Chế độ thử chưa nhập API Key ${creds.provider.toUpperCase()}] ${preview}`,
-        latencyMs: 5,
-        matchedTerms,
-        usedDemoFallback: true,
-      };
+    if (candidates.length === 0) {
+      throw new Error(
+        `Chưa cấu hình API Key cho ${AI_PROVIDER_CATALOG[params.provider].name} (cả API User bổ sung lẫn API Quản trị mặc định). Hãy thêm API Key trong mục Cấu hình AI.`
+      );
     }
 
     const sys = buildMedicalSystemInstruction({
@@ -1534,7 +2087,11 @@ export const standaloneStore = {
       terms: params.terms,
     });
     const prompt = `Dịch chính xác đoạn phát biểu y khoa sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch):\n\n${params.text}`;
-    const translatedText = await callDirectBrowserAI(creds, sys, prompt);
+    const execRes = await executeStandaloneWithFailover({
+      candidates,
+      run: (creds) => callDirectBrowserAI(creds, sys, prompt),
+    });
+    const translatedText = execRes.result;
     const matchedTerms = matchGlossaryTerms({
       sourceText: params.text,
       translatedText,
@@ -1546,7 +2103,8 @@ export const standaloneStore = {
       translatedText,
       latencyMs: Date.now() - startedAt,
       matchedTerms,
-      usedDemoFallback: false,
+      failoverCount: execRes.failoverCount,
+      usedScope: execRes.usedScope,
     };
   },
 };

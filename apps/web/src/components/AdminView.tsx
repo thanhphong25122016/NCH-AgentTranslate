@@ -12,14 +12,18 @@ import {
 } from 'lucide-react';
 import {
   LANGUAGES,
+  type AppSettings,
   type GlossaryContribution,
   type UserAccount,
   type UserRole,
 } from '@nch/shared';
 import { api } from '../lib/api';
+import { ApiKeyPoolPanel } from './ApiKeyPoolPanel';
 
 interface AdminViewProps {
   currentUser: UserAccount;
+  settings: AppSettings | null;
+  onSettingsUpdated: (next: AppSettings) => void;
   onGlossaryChanged: () => void;
 }
 
@@ -29,7 +33,13 @@ const ROLE_LABELS: Record<UserRole, string> = {
   viewer: 'Thành viên',
 };
 
-export const AdminView: React.FC<AdminViewProps> = ({ currentUser, onGlossaryChanged }) => {
+export const AdminView: React.FC<AdminViewProps> = ({
+  currentUser,
+  settings,
+  onSettingsUpdated,
+  onGlossaryChanged,
+}) => {
+  const [adminTab, setAdminTab] = useState<'users' | 'api_keys'>('users');
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [contributions, setContributions] = useState<GlossaryContribution[]>([]);
   const [loading, setLoading] = useState(true);
@@ -89,7 +99,7 @@ export const AdminView: React.FC<AdminViewProps> = ({ currentUser, onGlossaryCha
       setNewRole('editor');
       setBanner({
         type: 'info',
-        text: `Đã tạo tài khoản "${created.displayName}" (@${created.username}) với quyền ${ROLE_LABELS[created.role]}.`,
+        text: `Đã tạo tài khoản "${created.displayName}" (@${created.username}) với quyền ${ROLE_LABELS[created.role]}. Tài khoản này mặc định dùng được bộ API Quản trị mà không thấy Key.`,
       });
       void loadAll();
     } catch (err) {
@@ -210,54 +220,85 @@ export const AdminView: React.FC<AdminViewProps> = ({ currentUser, onGlossaryCha
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* Overview Stat Cards */}
-      <div className="admin-stat-grid">
-        <div className="admin-stat-card">
-          <span className="admin-stat-label">Tổng tài khoản</span>
-          <strong className="admin-stat-value">{users.length}</strong>
-        </div>
-        <div className="admin-stat-card">
-          <span className="admin-stat-label">Quản trị viên</span>
-          <strong className="admin-stat-value" style={{ color: 'var(--teal-700)' }}>{adminCount}</strong>
-        </div>
-        <div className="admin-stat-card">
-          <span className="admin-stat-label">Biên tập viên Từ điển</span>
-          <strong className="admin-stat-value" style={{ color: 'var(--blue-700)' }}>{editorCount}</strong>
-        </div>
-        <div className="admin-stat-card">
-          <span className="admin-stat-label">Đề xuất Từ điển chờ duyệt</span>
-          <strong className="admin-stat-value" style={{ color: pendingContribs.length > 0 ? '#b45309' : 'var(--ink-primary)' }}>
-            {pendingContribs.length}
-          </strong>
-        </div>
+      {/* Admin Section Switcher: Accounts vs 2-Section API Pools */}
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button
+          id="admin-subtab-users"
+          type="button"
+          className={`btn ${adminTab === 'users' ? 'btn--primary' : ''}`}
+          onClick={() => setAdminTab('users')}
+        >
+          <Users size={15} /> Tài khoản & Phân quyền ({users.length})
+        </button>
+        <button
+          id="admin-subtab-api-keys"
+          type="button"
+          className={`btn ${adminTab === 'api_keys' ? 'btn--primary' : ''}`}
+          onClick={() => setAdminTab('api_keys')}
+        >
+          <KeyRound size={15} /> Kho API Key (1. API Quản trị · 2. API User bổ sung)
+        </button>
       </div>
 
-      {banner && (
-        <div className={`notice-banner ${banner.type === 'error' ? 'notice-banner--error' : ''}`}>
-          <span>{banner.text}</span>
-          <button type="button" className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setBanner(null)}>
-            <X size={14} />
-          </button>
-        </div>
-      )}
-
-      {/* User Creation & RBAC Role Assignment */}
-      <div className="page-card">
-        <div className="page-header">
-          <div>
-            <h2 className="page-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <Users size={20} color="#0f766e" />
-              Quản lý Tài khoản & Cấp quyền Biên tập viên
-            </h2>
-            <p className="page-desc">
-              Tạo tài khoản cho bác sĩ / thư ký khoa học và cấp quyền <strong>Biên tập viên Từ điển</strong> để họ được phép đóng góp, sửa đổi, nhập Excel và phê duyệt thuật ngữ Y khoa.
-            </p>
+      {adminTab === 'api_keys' ? (
+        <ApiKeyPoolPanel
+          currentUser={currentUser}
+          settings={settings}
+          onOpenLogin={() => undefined}
+          onSettingsUpdated={onSettingsUpdated}
+        />
+      ) : (
+        <>
+          {/* Overview Stat Cards */}
+          <div className="admin-stat-grid">
+            <div className="admin-stat-card">
+              <span className="admin-stat-label">Tổng tài khoản</span>
+              <strong className="admin-stat-value">{users.length}</strong>
+            </div>
+            <div className="admin-stat-card">
+              <span className="admin-stat-label">Quản trị viên</span>
+              <strong className="admin-stat-value" style={{ color: 'var(--teal-700)' }}>{adminCount}</strong>
+            </div>
+            <div className="admin-stat-card">
+              <span className="admin-stat-label">Biên tập viên Từ điển</span>
+              <strong className="admin-stat-value" style={{ color: 'var(--blue-700)' }}>{editorCount}</strong>
+            </div>
+            <div className="admin-stat-card">
+              <span className="admin-stat-label">Đề xuất Từ điển chờ duyệt</span>
+              <strong className="admin-stat-value" style={{ color: pendingContribs.length > 0 ? '#b45309' : 'var(--ink-primary)' }}>
+                {pendingContribs.length}
+              </strong>
+            </div>
           </div>
-        </div>
 
-        <form
-          onSubmit={handleCreateUser}
-          style={{
+          {banner && (
+            <div className={`notice-banner ${banner.type === 'error' ? 'notice-banner--error' : ''}`}>
+              <span>{banner.text}</span>
+              <button type="button" className="icon-btn" style={{ width: 28, height: 28 }} onClick={() => setBanner(null)}>
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
+          {/* User Creation & RBAC Role Assignment */}
+          <div className="page-card">
+            <div className="page-header">
+              <div>
+                <h2 className="page-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <Users size={20} color="#0f766e" />
+                  Quản lý Tài khoản & Cấp quyền Biên tập viên
+                </h2>
+                <p className="page-desc">
+                  Tạo tài khoản đăng nhập cho bác sĩ / thư ký khoa học. Khi đăng nhập, user sẽ{' '}
+                  <strong>mặc định dùng được bộ API Quản trị mặc định mà không xem được Key</strong>{' '}
+                  (hoặc tự thêm API User bổ sung riêng).
+                </p>
+              </div>
+            </div>
+
+            <form
+              onSubmit={handleCreateUser}
+              style={{
             padding: 16,
             borderRadius: 12,
             background: 'var(--bg-subtle)',
@@ -575,6 +616,8 @@ export const AdminView: React.FC<AdminViewProps> = ({ currentUser, onGlossaryCha
             </div>
           </form>
         </div>
+      )}
+        </>
       )}
     </div>
   );

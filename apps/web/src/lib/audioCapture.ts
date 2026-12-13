@@ -127,6 +127,9 @@ export async function startPcmAudioCapture(params: {
   }
 
   const audioCtx = new AudioContext();
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume().catch(() => undefined);
+  }
   const sourceNode = audioCtx.createMediaStreamSource(stream);
   const analyser = audioCtx.createAnalyser();
   analyser.fftSize = 64;

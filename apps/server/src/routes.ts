@@ -1,9 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   AI_PROVIDER_CATALOG,
+  classifyFailoverError,
   LANGUAGES,
   matchGlossaryTerms,
   type AIProviderId,
+  type ApiKeyScope,
   type ContributionStatus,
   type ForeignLanguageCode,
   type LanguageCode,
@@ -11,9 +13,11 @@ import {
   type UserRole,
 } from '@nch/shared';
 import {
+  executeWithKeyPoolFailover,
   summarizeConferenceSession,
   testProviderConnection,
   translateMedicalText,
+  type ProviderAuth,
 } from './ai/textProviders.js';
 import type { TranslateDatabase } from './db.js';
 import {
@@ -36,6 +40,22 @@ function getAuthenticatedUser(req: FastifyRequest, db: TranslateDatabase): UserA
   const token = extractBearerToken(req);
   if (!token) return null;
   return db.getUserByToken(token);
+}
+
+function requireAuthenticatedUser(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  db: TranslateDatabase
+): UserAccount | null {
+  const user = getAuthenticatedUser(req, db);
+  if (!user) {
+    void reply.code(401).send({
+      error:
+        'Vui lòng đăng nhập tài khoản để sử dụng phiên dịch AI và quản lý API Key. Tài khoản chưa đăng nhập không được phép dùng API Quản trị mặc định.',
+    });
+    return null;
+  }
+  return user;
 }
 
 function requireRole(
@@ -72,7 +92,7 @@ export function registerApiRoutes(
   app.get('/api/health', async () => ({
     status: 'ok',
     service: 'NCH-AgentTranslate',
-    version: '1.2.0',
+    version: '1.3.0',
     timestamp: new Date().toISOString(),
     activeRooms: roomManager.listActiveRooms().length,
   }));
@@ -211,23 +231,152 @@ export function registerApiRoutes(
 
   // ===================== SETTINGS & AI PROVIDERS =====================
 
-  app.get('/api/settings', async () => db.getPublicSettings());
+  app.get('/api/settings', async (req) => {
+    const user = getAuthenticatedUser(req, db);
+    return db.getPublicSettings(user);
+  });
 
   app.put('/api/settings', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
     const body = (req.body ?? {}) as Parameters<TranslateDatabase['updateSettings']>[0];
     const modifiesServerApiKey = Boolean(
       body.providerUpdates &&
         Object.values(body.providerUpdates).some((u) => u && 'apiKey' in u)
     );
 
-    if (modifiesServerApiKey) {
-      const admin = requireRole(req, reply, db, ['admin']);
-      if (!admin) return;
+    if (modifiesServerApiKey && user.role !== 'admin') {
+      return reply.code(403).send({
+        error: 'Chỉ Quản trị viên mới được phép thay đổi API Quản trị mặc định.',
+      });
     }
-    return db.updateSettings(body);
+    return db.updateSettings(body, user);
+  });
+
+  // ===================== 2-TIER MULTI-KEY POOLS (ADMIN DEFAULT + USER SUPPLEMENTARY) =====================
+
+  app.get('/api/api-keys', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
+    return db.listApiKeysForUser(user);
+  });
+
+  app.post('/api/api-keys', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
+    const body = (req.body ?? {}) as {
+      scope?: ApiKeyScope;
+      provider?: AIProviderId;
+      label?: string;
+      apiKey?: string;
+      model?: string;
+      baseUrl?: string;
+    };
+
+    const scope: ApiKeyScope = body.scope === 'admin' ? 'admin' : 'user';
+    if (scope === 'admin' && user.role !== 'admin') {
+      return reply.code(403).send({
+        error: 'Chỉ Quản trị viên mới có quyền thêm API Quản trị mặc định.',
+      });
+    }
+    if (!body.provider || !AI_PROVIDER_CATALOG[body.provider]) {
+      return reply.code(400).send({ error: 'Nhà cung cấp AI không hợp lệ.' });
+    }
+    if (!body.apiKey?.trim() && body.provider !== 'custom') {
+      return reply.code(400).send({ error: 'Vui lòng dán API Key hợp lệ.' });
+    }
+
+    try {
+      return db.addApiKey({
+        scope,
+        ownerUserId: scope === 'user' ? user.id : undefined,
+        provider: body.provider,
+        label: body.label,
+        apiKey: body.apiKey ?? '',
+        model: body.model,
+        baseUrl: body.baseUrl,
+      });
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : 'Không thêm được API Key.',
+      });
+    }
+  });
+
+  app.patch('/api/api-keys/:id', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as {
+      label?: string;
+      enabled?: boolean;
+      model?: string | null;
+      baseUrl?: string | null;
+      priority?: number;
+      resetStatus?: boolean;
+    };
+    try {
+      const updated = db.updateApiKey(id, user, body);
+      if (!updated) return reply.code(404).send({ error: 'Không tìm thấy API Key.' });
+      return updated;
+    } catch (err) {
+      return reply.code(403).send({
+        error: err instanceof Error ? err.message : 'Không có quyền cập nhật API Key này.',
+      });
+    }
+  });
+
+  app.delete('/api/api-keys/:id', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    try {
+      const ok = db.deleteApiKey(id, user);
+      if (!ok) return reply.code(404).send({ error: 'Không tìm thấy API Key.' });
+      return { ok: true };
+    } catch (err) {
+      return reply.code(403).send({
+        error: err instanceof Error ? err.message : 'Không có quyền xóa API Key này.',
+      });
+    }
+  });
+
+  app.post('/api/api-keys/:id/test', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
+    const { id } = req.params as { id: string };
+    let candidate;
+    try {
+      candidate = db.getDecryptedKeyById(id, user);
+    } catch (err) {
+      return reply.code(403).send({
+        ok: false,
+        latencyMs: 0,
+        message: err instanceof Error ? err.message : 'Không có quyền kiểm tra API Key này.',
+      });
+    }
+    if (!candidate) {
+      return reply.code(404).send({ ok: false, latencyMs: 0, message: 'Không tìm thấy API Key.' });
+    }
+
+    const res = await testProviderConnection({
+      provider: candidate.provider,
+      apiKey: candidate.apiKey,
+      model: candidate.model,
+      baseUrl: candidate.baseUrl,
+    });
+    if (res.ok) {
+      db.markApiKeySuccess(candidate.id);
+    } else {
+      const kind = classifyFailoverError(res.message);
+      if (kind) db.markApiKeyFailure(candidate.id, res.message, kind);
+    }
+    return res;
   });
 
   app.post('/api/settings/test-provider', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
     const body = (req.body ?? {}) as {
       provider: AIProviderId;
       apiKey?: string;
@@ -238,68 +387,117 @@ export function registerApiRoutes(
       return reply.code(400).send({ ok: false, message: 'Nhà cung cấp AI không hợp lệ.' });
     }
 
-    const creds = db.resolveProviderCredentials(body.provider, {
-      apiKey: body.apiKey,
+    // If user typed a raw draft key to verify before saving, test that draft directly
+    if (body.apiKey?.trim()) {
+      const settings = db.getPublicSettings(user);
+      return testProviderConnection({
+        provider: body.provider,
+        apiKey: body.apiKey.trim(),
+        model: body.model?.trim() || settings.providers[body.provider].model,
+        baseUrl: body.baseUrl?.trim() || settings.providers[body.provider].baseUrl,
+      });
+    }
+
+    const candidates = db.getDecryptedKeyCandidates(body.provider, user, {
       model: body.model,
       baseUrl: body.baseUrl,
     });
-
-    if (!creds.apiKey && body.provider !== 'custom') {
+    if (candidates.length === 0) {
       return {
         ok: false,
         latencyMs: 0,
-        message: `Chưa có API Key cho ${AI_PROVIDER_CATALOG[body.provider].name}.`,
+        message: `Chưa có API Key khả dụng cho ${AI_PROVIDER_CATALOG[body.provider].name} (cả API User bổ sung và API Quản trị mặc định).`,
       };
     }
 
-    return testProviderConnection({
-      provider: body.provider,
-      apiKey: creds.apiKey,
-      model: creds.model,
-      baseUrl: creds.baseUrl,
-    });
+    const startedAt = Date.now();
+    try {
+      const execRes = await executeWithKeyPoolFailover({
+        candidates: candidates.map((c) => ({
+          provider: c.provider,
+          apiKey: c.apiKey,
+          model: c.model,
+          baseUrl: c.baseUrl,
+          keyId: c.id || undefined,
+          keyScope: c.scope,
+          keyLabel: c.label,
+        })),
+        run: async (auth) => {
+          const check = await testProviderConnection(auth);
+          if (!check.ok) throw new Error(check.message);
+          return check;
+        },
+        onSuccess: (keyId) => db.markApiKeySuccess(keyId),
+        onFailover: (keyId, errMsg, kind) => db.markApiKeyFailure(keyId, errMsg, kind),
+      });
+      const sourceText =
+        execRes.usedScope === 'user' ? 'API User bổ sung' : 'API Quản trị mặc định';
+      return {
+        ...execRes.result,
+        message: `${execRes.result.message} (Nguồn: ${sourceText}${
+          execRes.failoverCount > 0 ? `, tự chuyển ${execRes.failoverCount} lần` : ''
+        })`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        message: err instanceof Error ? err.message : 'Lỗi kết nối AI',
+      };
+    }
   });
 
   app.post('/api/translate/text', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
     const body = (req.body ?? {}) as {
       text: string;
       sourceLang: LanguageCode;
       targetLang: LanguageCode;
       provider?: AIProviderId;
       activeCategoryIds?: string[];
-      clientApiKey?: string;
     };
     if (!body.text?.trim()) {
       return reply.code(400).send({ error: 'Vui lòng nhập nội dung cần dịch.' });
     }
-    const settings = db.getPublicSettings();
+    const settings = db.getPublicSettings(user);
     const provider = body.provider || settings.translationProvider;
-    const creds = db.resolveProviderCredentials(provider, { apiKey: body.clientApiKey });
+    const candidates: ProviderAuth[] = db.getDecryptedKeyCandidates(provider, user).map((c) => ({
+      provider: c.provider,
+      apiKey: c.apiKey,
+      model: c.model,
+      baseUrl: c.baseUrl,
+      keyId: c.id || undefined,
+      keyScope: c.scope,
+      keyLabel: c.label,
+    }));
     const terms = db.listTerms(
       body.activeCategoryIds?.length
         ? { categoryIds: body.activeCategoryIds }
         : { enabledOnly: true }
     );
 
-    if (!creds.apiKey && provider !== 'custom') {
-      return reply
-        .code(400)
-        .send({ error: `Chưa cấu hình API Key cho ${AI_PROVIDER_CATALOG[provider].name}.` });
+    if (candidates.length === 0) {
+      return reply.code(400).send({
+        error: `Chưa cấu hình API Key cho ${AI_PROVIDER_CATALOG[provider].name} (cả API User bổ sung lẫn API Quản trị mặc định).`,
+      });
     }
 
-    const result = await translateMedicalText({
-      auth: {
-        provider,
-        apiKey: creds.apiKey,
-        model: creds.model,
-        baseUrl: creds.baseUrl,
-      },
-      text: body.text,
-      sourceLang: body.sourceLang,
-      targetLang: body.targetLang,
-      glossaryTerms: terms,
+    const execRes = await executeWithKeyPoolFailover({
+      candidates,
+      run: (auth) =>
+        translateMedicalText({
+          auth,
+          text: body.text,
+          sourceLang: body.sourceLang,
+          targetLang: body.targetLang,
+          glossaryTerms: terms,
+        }),
+      onSuccess: (keyId) => db.markApiKeySuccess(keyId),
+      onFailover: (keyId, errMsg, kind) => db.markApiKeyFailure(keyId, errMsg, kind),
     });
 
+    const result = execRes.result;
     const matchedTerms = matchGlossaryTerms({
       sourceText: body.text,
       translatedText: result.translatedText,
@@ -313,6 +511,8 @@ export function registerApiRoutes(
       translatedText: result.translatedText,
       latencyMs: result.latencyMs,
       provider,
+      keySource: execRes.usedScope,
+      failoverCount: execRes.failoverCount,
       matchedTerms,
     };
   });
@@ -579,34 +779,45 @@ export function registerApiRoutes(
   });
 
   app.post('/api/sessions/:id/summarize', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
     const { id } = req.params as { id: string };
     const found = db.getSession(id);
     if (!found) return reply.code(404).send({ error: 'Không tìm thấy phiên hội thảo.' });
 
-    const body = (req.body ?? {}) as { provider?: AIProviderId; clientApiKey?: string };
-    const settings = db.getPublicSettings();
+    const body = (req.body ?? {}) as { provider?: AIProviderId };
+    const settings = db.getPublicSettings(user);
     const provider = body.provider || settings.summaryProvider || settings.translationProvider;
-    const creds = db.resolveProviderCredentials(provider, { apiKey: body.clientApiKey });
+    const candidates: ProviderAuth[] = db.getDecryptedKeyCandidates(provider, user).map((c) => ({
+      provider: c.provider,
+      apiKey: c.apiKey,
+      model: c.model,
+      baseUrl: c.baseUrl,
+      keyId: c.id || undefined,
+      keyScope: c.scope,
+      keyLabel: c.label,
+    }));
 
-    if (!creds.apiKey && provider !== 'custom') {
+    if (candidates.length === 0) {
       return reply.code(400).send({
-        error: `Chưa có API Key cho ${AI_PROVIDER_CATALOG[provider].name} để tạo tóm tắt AI.`,
+        error: `Chưa có API Key khả dụng cho ${AI_PROVIDER_CATALOG[provider].name} để tạo tóm tắt AI.`,
       });
     }
 
-    const summary = await summarizeConferenceSession({
-      auth: {
-        provider,
-        apiKey: creds.apiKey,
-        model: creds.model,
-        baseUrl: creds.baseUrl,
-      },
-      title: found.session.title,
-      segments: found.segments,
+    const execRes = await executeWithKeyPoolFailover({
+      candidates,
+      run: (auth) =>
+        summarizeConferenceSession({
+          auth,
+          title: found.session.title,
+          segments: found.segments,
+        }),
+      onSuccess: (keyId) => db.markApiKeySuccess(keyId),
+      onFailover: (keyId, errMsg, kind) => db.markApiKeyFailure(keyId, errMsg, kind),
     });
 
-    db.updateSessionSummary(id, summary);
-    return { summaryMarkdown: summary, provider };
+    db.updateSessionSummary(id, execRes.result);
+    return { summaryMarkdown: execRes.result, provider, keySource: execRes.usedScope };
   });
 
   app.get('/api/sessions/:id/export/:format', async (req, reply) => {
