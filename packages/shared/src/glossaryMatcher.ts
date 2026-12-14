@@ -26,44 +26,192 @@ function containsTerm(haystack: string, needle: string): boolean {
   return pattern.test(haystack);
 }
 
+function normalizeForTokenMatch(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const COMMON_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'have', 'been', 'will', 'are', 'was',
+  'của', 'cho', 'với', 'các', 'những', 'được', 'trong', 'người', 'bệnh', 'này', 'đang', 'một', 'hãy',
+  'tôi', 'bạn', 'khi', 'như', 'về', 'tại', 'theo', 'cần', 'dịch', 'nói', 'tiếng', 'việt', 'anh',
+]);
+
 /**
- * Layer 1: Builds a structured medical interpreter system instruction
- * injecting active specialty glossary terms for Gemini Live / OpenAI / Claude / Grok.
+ * Selects ONLY glossary terms that actually match or meaningfully overlap with `sourceText`
+ * so the LLM uses exact hospital terminology without ever hallucinating unrelated glossary items.
+ */
+export function selectRelevantGlossaryTerms(params: {
+  sourceText: string;
+  sourceLang: LanguageCode;
+  targetLang: LanguageCode;
+  terms: GlossaryTerm[];
+  maxTerms?: number;
+}): GlossaryTerm[] {
+  const { sourceText, sourceLang, targetLang, terms, maxTerms = 24 } = params;
+  const cleanSource = sourceText.trim();
+  if (!cleanSource || terms.length === 0) return [];
+
+  const foreignLang: ForeignLanguageCode | null =
+    sourceLang !== 'vi' ? sourceLang : targetLang !== 'vi' ? targetLang : null;
+  const pool = foreignLang ? terms.filter((t) => t.language === foreignLang) : terms;
+
+  const normSource = normalizeForTokenMatch(cleanSource);
+  const sourceTokens = new Set(
+    normSource
+      .split(' ')
+      .filter((w) => w.length >= 3 && !COMMON_STOP_WORDS.has(w))
+  );
+
+  const exactHits: GlossaryTerm[] = [];
+  const partialHits: Array<{ term: GlossaryTerm; score: number }> = [];
+
+  for (const term of pool) {
+    const primary = sourceLang === 'vi' ? term.vietnameseTerm : term.sourceTerm;
+    const secondary = sourceLang === 'vi' ? term.sourceTerm : term.vietnameseTerm;
+
+    if (
+      containsTerm(cleanSource, primary) ||
+      containsTerm(cleanSource, secondary) ||
+      (term.abbreviation ? containsTerm(cleanSource, term.abbreviation) : false)
+    ) {
+      exactHits.push(term);
+      continue;
+    }
+
+    // For CJK source text, check substring overlap of >= 2 chars
+    if (isCjkTerm(cleanSource) && isCjkTerm(primary)) {
+      let overlap = 0;
+      for (let i = 0; i <= primary.length - 2; i++) {
+        if (cleanSource.includes(primary.slice(i, i + 2))) overlap++;
+      }
+      if (overlap >= 2) {
+        partialHits.push({ term, score: overlap });
+      }
+      continue;
+    }
+
+    if (sourceTokens.size === 0) continue;
+    const termTokens = normalizeForTokenMatch(`${primary} ${term.abbreviation ?? ''}`)
+      .split(' ')
+      .filter((w) => w.length >= 3 && !COMMON_STOP_WORDS.has(w));
+    if (termTokens.length === 0) continue;
+
+    let matchedCount = 0;
+    for (const tok of termTokens) {
+      if (sourceTokens.has(tok)) matchedCount++;
+    }
+    // Require strong overlap: either >= 2 meaningful tokens match OR >= 60% of a short term matches
+    if (matchedCount >= 2 || (termTokens.length <= 2 && matchedCount === termTokens.length)) {
+      partialHits.push({ term, score: matchedCount / termTokens.length + matchedCount * 0.1 });
+    }
+  }
+
+  partialHits.sort((a, b) => b.score - a.score);
+  const selected = [...exactHits];
+  for (const item of partialHits) {
+    if (selected.length >= maxTerms) break;
+    selected.push(item.term);
+  }
+  return selected.slice(0, maxTerms);
+}
+
+/**
+ * Pure verbatim Speech-to-Text prompt with ZERO glossary bias so the model NEVER hallucinates
+ * or inserts medical terms that the speaker did not actually say.
+ */
+export function buildVerbatimTranscriptionPrompt(sourceLang: LanguageCode): string {
+  const meta = LANGUAGES[sourceLang];
+  return [
+    `Nghe đoạn âm thanh và chép lại CHÍNH XÁC NGUYÊN VĂN những gì người nói thực sự phát âm bằng ${meta.nameVi} (${meta.nativeName}).`,
+    'QUY TẮC BẮT BUỘC (KHÔNG ĐƯỢC VI PHẠM):',
+    '1. CHỈ chép đúng các từ bạn thực sự nghe rõ trong đoạn âm thanh. TUYỆT ĐỐI KHÔNG tự bịa thêm từ, KHÔNG đoán tiếp câu, KHÔNG thêm ví dụ, KHÔNG tự chèn thuật ngữ y khoa nếu người nói không phát âm.',
+    '2. Nếu người nói nói câu ngắn hoặc thông thường (ví dụ: "xin chào", "hãy thử dịch cho tôi..."), chép nguyên văn đúng như vậy.',
+    '3. Nếu đoạn âm thanh chỉ là im lặng, tiếng quạt, tiếng ồn nền, tiếng thở hoặc không có giọng nói rõ ràng, BẮT BUỘC trả về đúng chuỗi rỗng (không viết gì cả).',
+    '4. KHÔNG dịch sang ngôn ngữ khác, KHÔNG thêm ngoặc kép, KHÔNG thêm giải thích hay ký hiệu như [im lặng] / (tiếng ồn).',
+  ].join('\n');
+}
+
+/**
+ * Filters out silence markers, noise placeholders, or punctuation-only transcripts.
+ */
+export function sanitizeVerbatimTranscript(raw: string): string {
+  const cleaned = raw
+    .replace(/^["'「『]+|["'」』]+$/g, '')
+    .replace(/\[(?:silence|im lặng|tiếng ồn|noise|music|inaudible|unintelligible|blank_audio)[^\]]*\]/gi, '')
+    .replace(/\((?:silence|im lặng|tiếng ồn|noise|music|inaudible|không có giọng nói)[^)]*\)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return '';
+  // Reject outputs containing only punctuation or non-letter noise
+  if (!/[\p{L}\p{N}]/u.test(cleaned)) return '';
+  // Reject common refusal / empty-audio commentary echoes
+  if (
+    /^(không có giọng nói|không nghe thấy|chỉ có tạp âm|im lặng|no speech|silence|empty|n\/a|none)\.?$/i.test(
+      cleaned
+    )
+  ) {
+    return '';
+  }
+  return cleaned;
+}
+
+/**
+ * Layer 1: Builds a structured medical interpreter system instruction.
+ * When `sourceText` is provided, injects ONLY glossary terms relevant to that exact utterance
+ * to prevent smaller models from hallucinating unrelated specialty terms.
  */
 export function buildMedicalSystemInstruction(params: {
   sourceLang: LanguageCode;
   targetLang: LanguageCode;
   terms: GlossaryTerm[];
+  sourceText?: string;
   maxTerms?: number;
 }): string {
-  const { sourceLang, targetLang, terms, maxTerms = 180 } = params;
+  const { sourceLang, targetLang, terms, sourceText, maxTerms = 180 } = params;
   const sourceMeta = LANGUAGES[sourceLang];
   const targetMeta = LANGUAGES[targetLang];
 
-  // Filter glossary terms relevant to the active foreign language pair
   const foreignLang: ForeignLanguageCode | null =
     sourceLang !== 'vi' ? sourceLang : targetLang !== 'vi' ? targetLang : null;
 
-  const relevantTerms = foreignLang
-    ? terms.filter((t) => t.language === foreignLang).slice(0, maxTerms)
-    : terms.slice(0, maxTerms);
+  const relevantTerms =
+    typeof sourceText === 'string'
+      ? selectRelevantGlossaryTerms({
+          sourceText,
+          sourceLang,
+          targetLang,
+          terms,
+          maxTerms: Math.min(maxTerms, 24),
+        })
+      : foreignLang
+        ? terms.filter((t) => t.language === foreignLang).slice(0, maxTerms)
+        : terms.slice(0, maxTerms);
 
   const directionArrow =
     sourceLang === 'vi'
-      ? `${targetMeta.nameVi} ↔ Tiếng Việt (dịch từ Tiếng Việt sang ${targetMeta.nameVi})`
+      ? `Tiếng Việt → ${targetMeta.nameVi}`
       : `${sourceMeta.nameVi} → ${targetMeta.nameVi}`;
 
   const lines: string[] = [
-    'Bạn là một phiên dịch viên hội thảo Y khoa chuyên nghiệp (đặc biệt chuyên sâu Nhi khoa và Hồi sức cấp cứu).',
-    `Nhiệm vụ: Phiên dịch chính xác, mạch lạc, văn phong học thuật y học theo chiều: ${directionArrow}.`,
+    'Bạn là phiên dịch viên hội thảo Y khoa chuyên nghiệp (chuyên sâu Nhi khoa và Hồi sức).',
+    `Nhiệm vụ: Dịch CHÍNH XÁC, TRUNG THÀNH NGUYÊN NGHĨA theo chiều: ${directionArrow}.`,
     'Quy tắc bắt buộc:',
-    '1. Chỉ trả về bản dịch chính xác — KHÔNG giải thích thừa, KHÔNG bình luận, KHÔNG thêm lời chào.',
-    '2. Giữ nguyên đơn vị đo lâm sàng (mg/kg, ml/kg/h, mmHg, SpO2, FiO2, cmH2O), tên thuốc quốc tế và chỉ số xét nghiệm.',
-    '3. Tuân thủ nghiêm ngặt bảng thuật ngữ chuyên môn Y khoa dưới đây khi gặp từ tương ứng:',
+    '1. Chỉ trả về đúng bản dịch của câu gốc — KHÔNG giải thích, KHÔNG bình luận, KHÔNG thêm lời chào.',
+    '2. TUYỆT ĐỐI KHÔNG tự bịa thêm từ, KHÔNG đoán tiếp ý, KHÔNG thêm ví dụ hay thuật ngữ y khoa nếu câu gốc không nhắc tới.',
+    '3. Giữ nguyên đơn vị đo lâm sàng (mg/kg, ml/kg/h, mmHg, SpO2, FiO2, cmH2O), tên thuốc quốc tế và chỉ số xét nghiệm nếu có trong câu gốc.',
   ];
 
   if (relevantTerms.length > 0) {
-    lines.push('--- BẢNG THUẬT NGỮ Y KHOA ĐANG ÁP DỤNG ---');
+    lines.push(
+      '4. Nếu (và CHỈ NẾU) câu gốc thực sự có nhắc tới thuật ngữ dưới đây, hãy dùng đúng bản dịch tương ứng:'
+    );
+    lines.push('--- TỪ ĐIỂN THAM CHIẾU ---');
     for (const term of relevantTerms) {
       const abbr = term.abbreviation ? ` [${term.abbreviation}]` : '';
       if (sourceLang === 'vi') {
@@ -72,9 +220,7 @@ export function buildMedicalSystemInstruction(params: {
         lines.push(`- "${term.sourceTerm}"${abbr} => "${term.vietnameseTerm}"`);
       }
     }
-    lines.push('--- HẾT BẢNG THUẬT NGỮ ---');
-  } else {
-    lines.push('(Chưa có thuật ngữ tùy chỉnh bổ sung — sử dụng chuẩn thuật ngữ Y khoa quốc tế và Bộ Y tế Việt Nam.)');
+    lines.push('--- HẾT TỪ ĐIỂN ---');
   }
 
   return lines.join('\n');

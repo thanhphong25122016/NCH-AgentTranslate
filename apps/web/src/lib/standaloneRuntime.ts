@@ -5,6 +5,7 @@ import {
   buildMedicalSystemInstruction,
   buildModelsDiscoveryUrl,
   buildOpenAIChatUrl,
+  buildVerbatimTranscriptionPrompt,
   classifyFailoverError,
   isGemini4TextModel,
   LANGUAGES,
@@ -12,6 +13,7 @@ import {
   normalizeClaudeModel,
   normalizeGeminiModel,
   resolveEffectiveApiFormat,
+  sanitizeVerbatimTranscript,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
   type AIProviderId,
@@ -618,7 +620,7 @@ function wrapDirectFetchError(err: unknown, url: string, customBaseUrl?: string)
     customBaseUrl?.trim()
   ) {
     return new Error(
-      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.4.1 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
+      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.4.2 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
     );
   }
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {
@@ -975,69 +977,85 @@ export async function callDirectGeminiAudioTranslate(params: {
     params.pcmBase64Chunks,
     params.sampleRate
   );
-  if (rms < 0.008) {
+  if (rms < 0.015) {
     return { sourceText: '', translatedText: '', latencyMs: 0 };
   }
-
-  const systemInstruction = buildMedicalSystemInstruction({
-    sourceLang: params.sourceLang,
-    targetLang: params.targetLang,
-    terms: params.terms,
-  });
-
-  const prompt = [
-    `Nghe đoạn âm thanh y khoa (${LANGUAGES[params.sourceLang].nameVi}) và trả về JSON duy nhất với đúng 2 trường:`,
-    `{"sourceText": "lời nói gốc bằng ${LANGUAGES[params.sourceLang].nameVi}", "translatedText": "bản dịch chuẩn Y khoa bằng ${LANGUAGES[params.targetLang].nameVi}"}`,
-    'Nếu không có giọng nói rõ ràng, trả về {"sourceText": "", "translatedText": ""}.',
-  ].join('\n');
 
   const model = params.baseUrl?.trim() ? params.model : normalizeGeminiModel(params.model);
   const endpoint = buildGeminiGenerateEndpoint(model, params.apiKey, params.baseUrl);
 
-  let res: SmartFetchResponse;
+  // STEP 1: Pure Verbatim Speech-to-Text (ZERO glossary injection -> eliminates PICU hallucinations!)
+  const sttPrompt = buildVerbatimTranscriptionPrompt(params.sourceLang);
+  let sttRes: SmartFetchResponse;
   try {
-    res = await smartFetch(endpoint.url, {
+    sttRes = await smartFetch(endpoint.url, {
       method: 'POST',
       headers: endpoint.headers,
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemInstruction }] },
         contents: [
           {
             role: 'user',
             parts: [
-              { text: prompt },
+              { text: sttPrompt },
               { inlineData: { mimeType: 'audio/wav', data: wavBase64 } },
             ],
           },
         ],
-        generationConfig: buildDirectGeminiGenerationConfig(model, {
-          responseMimeType: 'application/json',
-        }),
+        generationConfig: isGemini4TextModel(model)
+          ? { thinkingConfig: { thinkingLevel: 'low' } }
+          : { temperature: 0.0 },
       }),
     });
   } catch (err) {
     throw wrapDirectFetchError(err, endpoint.url, params.baseUrl);
   }
 
-  if (!res.ok) {
-    const txt = await res.text();
-    throw new Error(`Gemini Audio lỗi (${res.status}): ${txt.slice(0, 220)}`);
+  if (!sttRes.ok) {
+    const txt = await sttRes.text();
+    throw new Error(`Gemini Audio STT lỗi (${sttRes.status}): ${txt.slice(0, 220)}`);
   }
 
-  const data = (await res.json()) as {
+  const sttData = (await sttRes.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
-  const raw = (data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '').trim();
-  try {
-    const parsed = JSON.parse(raw) as { sourceText?: string; translatedText?: string };
-    return {
-      sourceText: (parsed.sourceText ?? '').trim(),
-      translatedText: (parsed.translatedText ?? '').trim(),
-      latencyMs: Date.now() - startedAt,
-    };
-  } catch {
-    return { sourceText: '', translatedText: raw, latencyMs: Date.now() - startedAt };
+  const rawSource =
+    sttData.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+  const sourceText = sanitizeVerbatimTranscript(rawSource);
+
+  if (!sourceText) {
+    return { sourceText: '', translatedText: '', latencyMs: Date.now() - startedAt };
   }
+
+  if (params.sourceLang === params.targetLang) {
+    return { sourceText, translatedText: sourceText, latencyMs: Date.now() - startedAt };
+  }
+
+  // STEP 2: Faithful Medical Translation using ONLY glossary terms matching the spoken sentence!
+  const systemInstruction = buildMedicalSystemInstruction({
+    sourceLang: params.sourceLang,
+    targetLang: params.targetLang,
+    terms: params.terms,
+    sourceText,
+  });
+  const translatePrompt = `Dịch chính xác nguyên nghĩa câu sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch, tuyệt đối không thêm thông tin ngoài câu gốc):\n\n${sourceText}`;
+
+  const translatedText = await callDirectGeminiFormat(
+    {
+      provider: 'gemini',
+      apiKey: params.apiKey,
+      model,
+      baseUrl: params.baseUrl,
+      apiFormat: 'gemini',
+    },
+    systemInstruction,
+    translatePrompt
+  );
+
+  return {
+    sourceText,
+    translatedText: translatedText.trim(),
+    latencyMs: Date.now() - startedAt,
+  };
 }
 
 /**
@@ -1089,6 +1107,7 @@ export function openBrowserGeminiLiveSocket(params: {
       sourceLang: params.sourceLang,
       targetLang: params.targetLang,
       terms: params.terms,
+      maxTerms: 0,
     });
     const setup: Record<string, unknown> = {
       model: modelName,
@@ -2476,8 +2495,9 @@ export const standaloneStore = {
       sourceLang: params.sourceLang,
       targetLang: params.targetLang,
       terms: params.terms,
+      sourceText: params.text,
     });
-    const prompt = `Dịch chính xác đoạn phát biểu y khoa sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch):\n\n${params.text}`;
+    const prompt = `Dịch chính xác nguyên nghĩa câu sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch, tuyệt đối không thêm thông tin ngoài câu gốc):\n\n${params.text}`;
     const execRes = await executeStandaloneWithFailover({
       candidates,
       run: (creds) => callDirectBrowserAI(creds, sys, prompt),

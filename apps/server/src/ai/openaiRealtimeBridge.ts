@@ -37,6 +37,7 @@ export function createOpenAIRealtimeBridge(params: {
       sourceLang: params.sourceLang,
       targetLang: params.targetLang,
       terms: params.glossaryTerms,
+      maxTerms: 30,
     });
 
     ws.send(

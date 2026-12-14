@@ -61,12 +61,14 @@ import {
   type RuntimeMode,
 } from './lib/api';
 import {
+  createVadUtteranceCollector,
   isBrowserSpeechSupported,
   listAudioInputDevices,
   startBrowserSpeechRecognition,
   startPcmAudioCapture,
   type AudioInputDeviceInfo,
   type PcmCaptureHandle,
+  type VadUtteranceCollector,
 } from './lib/audioCapture';
 import { StreamingAudioPlayer } from './lib/audioPlayer';
 import { renderHighlightedMedicalText } from './lib/highlight';
@@ -165,8 +167,10 @@ const InterpreterWorkspace: React.FC = () => {
   const directLiveRef = useRef<{ sendPcm16: (b64: string) => void; close: () => void } | null>(
     null
   );
-  const standalonePcmChunksRef = useRef<string[]>([]);
-  const standaloneFlushTimerRef = useRef<number | null>(null);
+  const vadCollectorRef = useRef<VadUtteranceCollector | null>(null);
+  const sessionRunIdRef = useRef<number>(0);
+  const sourceLangRef = useRef<LanguageCode>(sourceLang);
+  const targetLangRef = useRef<LanguageCode>(targetLang);
   const standaloneSeqRef = useRef<number>(0);
   const standaloneSessionIdRef = useRef<string | null>(null);
   const captureRef = useRef<PcmCaptureHandle | null>(null);
@@ -176,6 +180,11 @@ const InterpreterWorkspace: React.FC = () => {
   const playerRef = useRef<StreamingAudioPlayer | null>(null);
   const sourceScrollRef = useRef<HTMLDivElement | null>(null);
   const targetScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    sourceLangRef.current = sourceLang;
+    targetLangRef.current = targetLang;
+  }, [sourceLang, targetLang]);
 
   const loadInitialData = async () => {
     try {
@@ -211,13 +220,13 @@ const InterpreterWorkspace: React.FC = () => {
     void listAudioInputDevices().then(setDevices);
     playerRef.current = new StreamingAudioPlayer();
     return () => {
+      sessionRunIdRef.current += 1;
       captureRef.current?.stop();
       browserSttRef.current?.stop();
       wsRef.current?.close();
       directLiveRef.current?.close();
-      if (standaloneFlushTimerRef.current !== null) {
-        window.clearInterval(standaloneFlushTimerRef.current);
-      }
+      vadCollectorRef.current?.reset();
+      vadCollectorRef.current = null;
       playerRef.current?.stopAll();
     };
   }, []);
@@ -280,52 +289,46 @@ const InterpreterWorkspace: React.FC = () => {
   const foreignLang: ForeignLanguageCode =
     sourceLang !== 'vi' ? sourceLang : targetLang !== 'vi' ? targetLang : 'en';
 
-  const handleSwapDirection = () => {
-    const nextSrc = targetLang;
-    const nextDst = sourceLang;
+  const applyLanguageDirection = (nextSrc: LanguageCode, nextDst: LanguageCode) => {
+    sourceLangRef.current = nextSrc;
+    targetLangRef.current = nextDst;
     setSourceLang(nextSrc);
     setTargetLang(nextDst);
-    if (isLive && wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'session.update_direction',
-          sourceLang: nextSrc,
-          targetLang: nextDst,
-        })
-      );
+    if (isLive) {
+      vadCollectorRef.current?.reset();
       browserSttRef.current?.setLang(nextSrc);
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'session.update_direction',
+            sourceLang: nextSrc,
+            targetLang: nextDst,
+          })
+        );
+      }
     }
+  };
+
+  const handleSwapDirection = () => {
+    applyLanguageDirection(targetLang, sourceLang);
   };
 
   const handleQuickForeignSelect = (lang: ForeignLanguageCode) => {
     const nextSrc = sourceLang === 'vi' ? 'vi' : lang;
     const nextDst = sourceLang === 'vi' ? lang : 'vi';
-    setSourceLang(nextSrc);
-    setTargetLang(nextDst);
-    if (isLive && wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'session.update_direction',
-          sourceLang: nextSrc,
-          targetLang: nextDst,
-        })
-      );
-      browserSttRef.current?.setLang(nextSrc);
-    }
+    applyLanguageDirection(nextSrc, nextDst);
   };
 
   const stopSession = () => {
+    sessionRunIdRef.current += 1;
     captureRef.current?.stop();
     captureRef.current = null;
     browserSttRef.current?.stop();
     browserSttRef.current = null;
     directLiveRef.current?.close();
     directLiveRef.current = null;
-    if (standaloneFlushTimerRef.current !== null) {
-      window.clearInterval(standaloneFlushTimerRef.current);
-      standaloneFlushTimerRef.current = null;
-    }
-    standalonePcmChunksRef.current = [];
+    vadCollectorRef.current?.reset();
+    vadCollectorRef.current = null;
     playerRef.current?.stopAll();
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'session.stop' }));
@@ -403,8 +406,11 @@ const InterpreterWorkspace: React.FC = () => {
       return;
     }
 
-    const src = override?.src ?? sourceLang;
-    const dst = override?.dst ?? targetLang;
+    const runId = ++sessionRunIdRef.current;
+    const src = override?.src ?? sourceLangRef.current;
+    const dst = override?.dst ?? targetLangRef.current;
+    sourceLangRef.current = src;
+    targetLangRef.current = dst;
     const sessionMode = override?.mode ?? (tab === 'twoway' ? 'two_way' : 'cabin');
     const shouldCaptureAudio = override?.captureAudio !== false;
 
@@ -512,8 +518,8 @@ const InterpreterWorkspace: React.FC = () => {
           onSegment: (s, t, latencyMs) =>
             appendStandaloneSegment({
               activeSessionId: localSess.id,
-              src,
-              dst,
+              src: sourceLangRef.current,
+              dst: targetLangRef.current,
               sourceText: s,
               translatedText: t,
               providerUsed: 'gemini',
@@ -524,12 +530,14 @@ const InterpreterWorkspace: React.FC = () => {
             if (enableTts) playerRef.current?.enqueuePcm24Base64(b64, 24000);
           },
           onError: (reason) => {
+            if (sessionRunIdRef.current !== runId) return;
             directLiveConnected = false;
             directLiveRef.current = null;
             const kind = classifyFailoverError(reason);
             if (kind) markStandaloneKeyFailure(nextCandidate.keyId, reason, kind);
             // Try rotating to next available official Gemini key automatically if more exist
             void resolveStandaloneKeyCandidates(token, 'gemini').then((remaining) => {
+              if (sessionRunIdRef.current !== runId) return;
               const hasAnother = remaining.some(
                 (c) => c.apiKey && !c.baseUrl?.trim() && (!c.keyId || !triedLiveKeyIds.has(c.keyId))
               );
@@ -540,9 +548,12 @@ const InterpreterWorkspace: React.FC = () => {
                 });
                 void connectBrowserGeminiLive();
               } else {
+                const isProtocolClose = reason.includes('1007') || reason.includes('đóng kết nối');
                 setNotice({
-                  level: 'warning',
-                  text: `${reason}. Đang tự chuyển sang chế độ phân đoạn Gemini Audio trực tiếp.`,
+                  level: isProtocolClose ? 'info' : 'warning',
+                  text: isProtocolClose
+                    ? 'Đã bật chế độ nhận diện câu hoàn chỉnh (VAD 2 bước chống đoán từ) — hãy nói rõ từng câu rồi nghỉ ~1 giây để hệ thống chép nguyên văn và dịch chính xác.'
+                    : `${reason}. Đang dùng chế độ nhận diện câu hoàn chỉnh (VAD 2 bước chống đoán từ).`,
                 });
               }
             });
@@ -578,16 +589,20 @@ const InterpreterWorkspace: React.FC = () => {
           lang: src,
           onInterim: (text) => setPartialText({ sourceText: text, translatedText: '' }),
           onFinal: (text) => {
+            if (sessionRunIdRef.current !== runId) return;
+            const liveSrc = sourceLangRef.current;
+            const liveDst = targetLangRef.current;
             void standaloneStore
               .translateLocalText({
                 token,
                 text,
-                sourceLang: src,
-                targetLang: dst,
+                sourceLang: liveSrc,
+                targetLang: liveDst,
                 provider: activeProvider,
                 terms,
               })
               .then((res) => {
+                if (sessionRunIdRef.current !== runId) return;
                 if (res.failoverCount > 0) {
                   setNotice({
                     level: 'info',
@@ -596,8 +611,8 @@ const InterpreterWorkspace: React.FC = () => {
                 }
                 appendStandaloneSegment({
                   activeSessionId: localSess.id,
-                  src,
-                  dst,
+                  src: liveSrc,
+                  dst: liveDst,
                   sourceText: text,
                   translatedText: res.translatedText,
                   providerUsed: activeProvider,
@@ -605,12 +620,13 @@ const InterpreterWorkspace: React.FC = () => {
                   terms,
                 });
               })
-              .catch((err) =>
+              .catch((err) => {
+                if (sessionRunIdRef.current !== runId) return;
                 setNotice({
                   level: 'error',
                   text: err instanceof Error ? err.message : 'Lỗi dịch thuật AI',
-                })
-              );
+                });
+              });
           },
           onError: (err) => setNotice({ level: 'warning', text: err }),
         });
@@ -621,82 +637,125 @@ const InterpreterWorkspace: React.FC = () => {
         });
       }
 
-      // Rolling ~2.8s Gemini Multimodal Audio chunk flush when native Gemini format keys are present
+      // Pause-based VAD utterance collector + ordered 2-step Verbatim STT -> Relevant-Glossary Translation queue
       if (nativeGeminiAudioCandidates.length > 0 && !useBrowserSpeech) {
-        let busy = false;
-        standaloneFlushTimerRef.current = window.setInterval(() => {
-          if (directLiveConnected || busy || standalonePcmChunksRef.current.length < 10) return;
-          busy = true;
-          const chunks = standalonePcmChunksRef.current.splice(0);
-          void resolveStandaloneKeyCandidates(token, 'gemini')
-            .then((poolCandidates) => {
-              const audioCandidates = poolCandidates.filter(
-                (c) =>
-                  c.apiKey &&
-                  resolveEffectiveApiFormat({
-                    provider: 'gemini',
-                    apiKey: c.apiKey,
-                    baseUrl: c.baseUrl,
-                    apiFormat: c.apiFormat,
-                  }) === 'gemini'
-              );
-              return executeStandaloneWithFailover({
-                candidates: audioCandidates,
-                run: (creds) =>
-                  callDirectGeminiAudioTranslate({
-                    apiKey: creds.apiKey,
-                    model: creds.model || 'gemini-3.5-flash-lite',
-                    baseUrl: creds.baseUrl,
-                    pcmBase64Chunks: chunks,
-                    sampleRate: 16000,
-                    sourceLang: src,
-                    targetLang: dst,
-                    terms,
-                  }),
+        let isSpeakingNow = false;
+        let inFlightCount = 0;
+        let audioQueueChain: Promise<void> = Promise.resolve();
+
+        vadCollectorRef.current = createVadUtteranceCollector({
+          silencePauseMs: 1050,
+          maxUtteranceMs: 13000,
+          minSpeechMs: 420,
+          onSpeechStateChange: (speaking) => {
+            isSpeakingNow = speaking;
+            if (sessionRunIdRef.current !== runId || directLiveConnected) return;
+            if (speaking) {
+              setPartialText({ sourceText: 'Đang nghe giọng nói...', translatedText: '' });
+            } else if (inFlightCount > 0) {
+              setPartialText({
+                sourceText: 'Đang nhận diện nguyên văn & dịch...',
+                translatedText: '',
               });
-            })
-            .then((execRes) => {
-              if (execRes.failoverCount > 0) {
+            } else {
+              setPartialText(null);
+            }
+          },
+          onUtteranceReady: (chunks) => {
+            if (sessionRunIdRef.current !== runId || directLiveConnected) return;
+            const utteranceSrc = sourceLangRef.current;
+            const utteranceDst = targetLangRef.current;
+            inFlightCount += 1;
+            if (!isSpeakingNow) {
+              setPartialText({
+                sourceText: 'Đang nhận diện nguyên văn & dịch...',
+                translatedText: '',
+              });
+            }
+
+            audioQueueChain = audioQueueChain.then(async () => {
+              if (sessionRunIdRef.current !== runId) return;
+              try {
+                const poolCandidates = await resolveStandaloneKeyCandidates(token, 'gemini');
+                const audioCandidates = poolCandidates.filter(
+                  (c) =>
+                    c.apiKey &&
+                    resolveEffectiveApiFormat({
+                      provider: 'gemini',
+                      apiKey: c.apiKey,
+                      baseUrl: c.baseUrl,
+                      apiFormat: c.apiFormat,
+                    }) === 'gemini'
+                );
+                const execRes = await executeStandaloneWithFailover({
+                  candidates: audioCandidates,
+                  run: (creds) =>
+                    callDirectGeminiAudioTranslate({
+                      apiKey: creds.apiKey,
+                      model: creds.model || 'gemini-3.5-flash-lite',
+                      baseUrl: creds.baseUrl,
+                      pcmBase64Chunks: chunks,
+                      sampleRate: 16000,
+                      sourceLang: utteranceSrc,
+                      targetLang: utteranceDst,
+                      terms,
+                    }),
+                });
+                if (sessionRunIdRef.current !== runId) return;
+                if (execRes.failoverCount > 0) {
+                  setNotice({
+                    level: 'info',
+                    text: 'API Key trước đó vừa hết hạn mức — hệ thống đã tự động chuyển sang API Key dự phòng!',
+                  });
+                }
+                const res = execRes.result;
+                if (res.sourceText || res.translatedText) {
+                  appendStandaloneSegment({
+                    activeSessionId: localSess.id,
+                    src: utteranceSrc,
+                    dst: utteranceDst,
+                    sourceText: res.sourceText,
+                    translatedText: res.translatedText,
+                    providerUsed: 'gemini',
+                    latencyMs: res.latencyMs,
+                    terms,
+                  });
+                }
+              } catch (err) {
+                if (sessionRunIdRef.current !== runId) return;
                 setNotice({
-                  level: 'info',
-                  text: 'API Key trước đó vừa hết hạn mức — hệ thống đã tự động chuyển sang API Key dự phòng!',
+                  level: 'error',
+                  text: err instanceof Error ? err.message : 'Lỗi dịch luồng âm thanh Gemini',
                 });
+              } finally {
+                inFlightCount = Math.max(0, inFlightCount - 1);
+                if (sessionRunIdRef.current === runId) {
+                  if (isSpeakingNow) {
+                    setPartialText({ sourceText: 'Đang nghe giọng nói...', translatedText: '' });
+                  } else if (inFlightCount > 0) {
+                    setPartialText({
+                      sourceText: 'Đang nhận diện nguyên văn & dịch...',
+                      translatedText: '',
+                    });
+                  } else {
+                    setPartialText(null);
+                  }
+                }
               }
-              const res = execRes.result;
-              if (res.sourceText || res.translatedText) {
-                appendStandaloneSegment({
-                  activeSessionId: localSess.id,
-                  src,
-                  dst,
-                  sourceText: res.sourceText,
-                  translatedText: res.translatedText,
-                  providerUsed: 'gemini',
-                  latencyMs: res.latencyMs,
-                  terms,
-                });
-              }
-            })
-            .catch((err) =>
-              setNotice({
-                level: 'error',
-                text: err instanceof Error ? err.message : 'Lỗi dịch luồng âm thanh Gemini',
-              })
-            )
-            .finally(() => {
-              busy = false;
             });
-        }, 1000);
+          },
+        });
       }
 
       try {
         const handle = await startPcmAudioCapture({
           sourceMode: audioSourceMode,
           deviceId: selectedDeviceId || undefined,
-          onPcmChunk: (pcm16Base64) => {
+          onPcmChunk: (pcm16Base64, _sampleRate, rms, durationMs) => {
             if (directLiveRef.current && directLiveConnected) {
               directLiveRef.current.sendPcm16(pcm16Base64);
             } else if (!useBrowserSpeech && nativeGeminiAudioCandidates.length > 0) {
-              standalonePcmChunksRef.current.push(pcm16Base64);
+              vadCollectorRef.current?.pushFrame(pcm16Base64, rms, durationMs);
             }
           },
           onLevels: setWaveBars,
@@ -760,8 +819,8 @@ const InterpreterWorkspace: React.FC = () => {
                 JSON.stringify({
                   type: 'text.translate',
                   text,
-                  sourceLang: src,
-                  targetLang: dst,
+                  sourceLang: sourceLangRef.current,
+                  targetLang: targetLangRef.current,
                   isFinal: false,
                 })
               );
@@ -773,8 +832,8 @@ const InterpreterWorkspace: React.FC = () => {
                 JSON.stringify({
                   type: 'text.translate',
                   text,
-                  sourceLang: src,
-                  targetLang: dst,
+                  sourceLang: sourceLangRef.current,
+                  targetLang: targetLangRef.current,
                   isFinal: true,
                 })
               );
@@ -994,6 +1053,9 @@ const InterpreterWorkspace: React.FC = () => {
     const next = !micMuted;
     setMicMuted(next);
     captureRef.current?.setMuted(next);
+    if (next) {
+      vadCollectorRef.current?.flushNow();
+    }
   };
 
   const handleToggleTts = () => {
@@ -1008,6 +1070,8 @@ const InterpreterWorkspace: React.FC = () => {
   const handleStartTwoWaySide = (dir: 'vi_to_foreign' | 'foreign_to_vi') => {
     const src: LanguageCode = dir === 'vi_to_foreign' ? 'vi' : foreignLang;
     const dst: LanguageCode = dir === 'vi_to_foreign' ? foreignLang : 'vi';
+    sourceLangRef.current = src;
+    targetLangRef.current = dst;
     setSourceLang(src);
     setTargetLang(dst);
     void startSession({ mode: 'two_way', src, dst, captureAudio: true });
@@ -1232,10 +1296,8 @@ const InterpreterWorkspace: React.FC = () => {
                     value={sourceLang}
                     onChange={(e) => {
                       const val = e.target.value as LanguageCode;
-                      setSourceLang(val);
-                      if (val === targetLang) {
-                        setTargetLang(val === 'vi' ? 'en' : 'vi');
-                      }
+                      const nextDst = val === targetLang ? (val === 'vi' ? 'en' : 'vi') : targetLang;
+                      applyLanguageDirection(val, nextDst);
                     }}
                   >
                     {Object.values(LANGUAGES).map((l) => (
@@ -1261,10 +1323,8 @@ const InterpreterWorkspace: React.FC = () => {
                     value={targetLang}
                     onChange={(e) => {
                       const val = e.target.value as LanguageCode;
-                      setTargetLang(val);
-                      if (val === sourceLang) {
-                        setSourceLang(val === 'vi' ? 'en' : 'vi');
-                      }
+                      const nextSrc = val === sourceLang ? (val === 'vi' ? 'en' : 'vi') : sourceLang;
+                      applyLanguageDirection(nextSrc, val);
                     }}
                   >
                     {Object.values(LANGUAGES).map((l) => (
@@ -1421,8 +1481,11 @@ const InterpreterWorkspace: React.FC = () => {
                             )}
                           </p>
                           <div className="segment-meta">
+                            <span className="segment-speaker-badge">#{seg.sequence}</span>
                             <span>{new Date(seg.timestampMs).toTimeString().slice(0, 8)}</span>
-                            <span className="segment-live-pill">Live</span>
+                            <span className="segment-live-pill">
+                              {LANGUAGES[seg.sourceLang].shortCode}
+                            </span>
                             {seg.speakerLabel && (
                               <span className="segment-speaker-badge">{seg.speakerLabel}</span>
                             )}
@@ -1471,6 +1534,13 @@ const InterpreterWorkspace: React.FC = () => {
                               (t) => setSelectedTermId(t.termId)
                             )}
                           </p>
+                          <div className="segment-meta">
+                            <span className="segment-speaker-badge">#{seg.sequence}</span>
+                            <span>{new Date(seg.timestampMs).toTimeString().slice(0, 8)}</span>
+                            <span className="segment-live-pill">
+                              {LANGUAGES[seg.sourceLang].shortCode} → {LANGUAGES[seg.targetLang].shortCode}
+                            </span>
+                          </div>
                           {seg.matchedTerms.length > 0 && (
                             <div className="term-chip-row">
                               {seg.matchedTerms.map((m) => (

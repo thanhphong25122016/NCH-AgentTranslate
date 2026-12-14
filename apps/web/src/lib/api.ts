@@ -180,7 +180,7 @@ export const api = {
       ? Promise.resolve({
           status: 'ok',
           service: 'NCH-AgentTranslate (Standalone)',
-          version: '1.4.1',
+          version: '1.4.2',
           activeRooms: 0,
         })
       : apiFetch<{ status: string; service: string; version: string; activeRooms: number }>(

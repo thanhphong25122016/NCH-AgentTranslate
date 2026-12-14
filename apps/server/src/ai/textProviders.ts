@@ -4,12 +4,14 @@ import {
   buildMedicalSystemInstruction,
   buildModelsDiscoveryUrl,
   buildOpenAIChatUrl,
+  buildVerbatimTranscriptionPrompt,
   classifyFailoverError,
   isGemini4TextModel,
   LANGUAGES,
   normalizeClaudeModel,
   normalizeGeminiModel,
   resolveEffectiveApiFormat,
+  sanitizeVerbatimTranscript,
   type AIProviderId,
   type ApiFormat,
   type ApiKeyScope,
@@ -386,9 +388,10 @@ export async function translateMedicalText(params: {
     sourceLang: params.sourceLang,
     targetLang: params.targetLang,
     terms: params.glossaryTerms,
+    sourceText: cleanText,
   });
 
-  const userPrompt = `Dịch chính xác đoạn phát biểu y khoa sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch):\n\n${cleanText}`;
+  const userPrompt = `Dịch chính xác nguyên nghĩa câu sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch, tuyệt đối không thêm thông tin ngoài câu gốc):\n\n${cleanText}`;
 
   const translatedText = await generateWithProvider(params.auth, systemInstruction, userPrompt);
   return {
@@ -398,7 +401,8 @@ export async function translateMedicalText(params: {
 }
 
 /**
- * Transcribes raw 16kHz PCM audio via Gemini Multimodal or OpenAI Audio Transcriptions.
+ * Transcribes raw 16kHz PCM audio strictly verbatim (ZERO glossary bias) via Gemini or OpenAI STT
+ * so the model never hallucinates unrelated medical terms during pauses or quiet audio.
  */
 export async function transcribeAudioChunk(params: {
   sttAuth: ProviderAuth;
@@ -408,11 +412,6 @@ export async function transcribeAudioChunk(params: {
   glossaryTerms: GlossaryTerm[];
 }): Promise<string> {
   const wavBuffer = encodePcm16ToWav(params.pcm16, params.sampleRate, 1);
-  const langMeta = LANGUAGES[params.sourceLang];
-  const medicalHintTerms = params.glossaryTerms
-    .slice(0, 60)
-    .map((t) => (params.sourceLang === 'vi' ? t.vietnameseTerm : t.sourceTerm))
-    .join(', ');
 
   const sttFormat = resolveEffectiveApiFormat({
     provider: params.sttAuth.provider,
@@ -428,15 +427,7 @@ export async function transcribeAudioChunk(params: {
     const rawModel = params.sttAuth.sttModel || params.sttAuth.model;
     const model = params.sttAuth.baseUrl?.trim() ? rawModel : normalizeGeminiModel(rawModel);
     const endpoint = buildGeminiGenerateEndpoint(model, params.sttAuth.apiKey, params.sttAuth.baseUrl);
-
-    const prompt = [
-      `Chép lời (transcribe) chính xác âm thanh y khoa bằng ${langMeta.nameVi} (${langMeta.nativeName}).`,
-      'Nếu không có giọng nói rõ ràng hoặc chỉ có tạp âm, hãy trả về chuỗi rỗng.',
-      'Chỉ trả về văn bản lời nói gốc, không dịch, không thêm chú thích.',
-      medicalHintTerms ? `Thuật ngữ y khoa có thể xuất hiện: ${medicalHintTerms}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const prompt = buildVerbatimTranscriptionPrompt(params.sourceLang);
 
     const res = await fetch(endpoint.url, {
       method: 'POST',
@@ -470,7 +461,8 @@ export async function transcribeAudioChunk(params: {
     const data = (await res.json()) as {
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
     };
-    return (data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '').trim();
+    const rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+    return sanitizeVerbatimTranscript(rawText);
   }
 
   if (params.sttAuth.provider === 'openai' || sttFormat === 'openai') {
@@ -482,9 +474,6 @@ export async function transcribeAudioChunk(params: {
     form.append('file', blob, 'speech.wav');
     form.append('model', params.sttAuth.sttModel || 'gpt-4o-mini-transcribe');
     form.append('language', params.sourceLang);
-    if (medicalHintTerms) {
-      form.append('prompt', `Thuật ngữ y khoa hội thảo: ${medicalHintTerms.slice(0, 800)}`);
-    }
 
     const sttUrl = buildOpenAIChatUrl(
       params.sttAuth.baseUrl,
@@ -508,16 +497,16 @@ export async function transcribeAudioChunk(params: {
     }
 
     const data = (await res.json()) as { text?: string };
-    return (data.text ?? '').trim();
+    return sanitizeVerbatimTranscript(data.text ?? '');
   }
 
   throw new Error(`Bộ nhận diện giọng nói không hỗ trợ provider: ${params.sttAuth.provider}`);
 }
 
 /**
- * Single-call audio transcription + medical glossary translation via Gemini Multimodal
- * (fast & cost-effective when Gemini handles both listening and translation),
- * or 2-step STT + chosen LLM (Claude / GPT / Grok / Custom).
+ * Reliable 2-step Audio Pipeline (prevents glossary hallucination):
+ * 1. Pure verbatim Speech-to-Text (ZERO glossary injection).
+ * 2. Faithful Medical Translation using ONLY glossary terms relevant to the spoken sentence.
  */
 export async function processAudioChunkPipeline(params: {
   sttAuth: ProviderAuth;
@@ -529,92 +518,7 @@ export async function processAudioChunkPipeline(params: {
   glossaryTerms: GlossaryTerm[];
 }): Promise<AudioChunkResult> {
   const startedAt = Date.now();
-  const transFormat = resolveEffectiveApiFormat({
-    provider: params.translationAuth.provider,
-    apiKey: params.translationAuth.apiKey,
-    baseUrl: params.translationAuth.baseUrl,
-    apiFormat: params.translationAuth.apiFormat,
-  });
 
-  // Fast-path: When both STT & Translation use native Gemini format, do a single multimodal JSON call!
-  if (
-    params.sttAuth.provider === 'gemini' &&
-    params.translationAuth.provider === 'gemini' &&
-    transFormat === 'gemini'
-  ) {
-    const wavBuffer = encodePcm16ToWav(params.pcm16, params.sampleRate, 1);
-    const systemInstruction = buildMedicalSystemInstruction({
-      sourceLang: params.sourceLang,
-      targetLang: params.targetLang,
-      terms: params.glossaryTerms,
-    });
-
-    const model = params.translationAuth.baseUrl?.trim()
-      ? params.translationAuth.model
-      : normalizeGeminiModel(params.translationAuth.model);
-    const endpoint = buildGeminiGenerateEndpoint(
-      model,
-      params.translationAuth.apiKey,
-      params.translationAuth.baseUrl
-    );
-
-    const prompt = [
-      `Nghe đoạn âm thanh y khoa (${LANGUAGES[params.sourceLang].nameVi}) và trả về JSON duy nhất với đúng 2 trường:`,
-      `{"sourceText": "lời nói gốc bằng ${LANGUAGES[params.sourceLang].nameVi}", "translatedText": "bản dịch chuẩn Y khoa bằng ${LANGUAGES[params.targetLang].nameVi}"}`,
-      'Nếu không có giọng nói rõ ràng hoặc chỉ có tiếng ồn, trả về {"sourceText": "", "translatedText": ""}.',
-    ].join('\n');
-
-    const res = await fetch(endpoint.url, {
-      method: 'POST',
-      headers: endpoint.headers,
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { text: prompt },
-              {
-                inlineData: {
-                  mimeType: 'audio/wav',
-                  data: wavBuffer.toString('base64'),
-                },
-              },
-            ],
-          },
-        ],
-        generationConfig: buildGeminiGenerationConfig(model, {
-          responseMimeType: 'application/json',
-        }),
-      }),
-    });
-
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`Gemini Audio lỗi (${res.status}): ${body.slice(0, 260)}`);
-    }
-
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const raw = (data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '').trim();
-    try {
-      const parsed = JSON.parse(raw) as { sourceText?: string; translatedText?: string };
-      return {
-        sourceText: (parsed.sourceText ?? '').trim(),
-        translatedText: (parsed.translatedText ?? '').trim(),
-        latencyMs: Date.now() - startedAt,
-      };
-    } catch {
-      return {
-        sourceText: '',
-        translatedText: raw,
-        latencyMs: Date.now() - startedAt,
-      };
-    }
-  }
-
-  // Two-step Expert Pipeline: STT (Gemini or OpenAI) -> Medical LLM (Claude / GPT / Grok / Custom / Gemini)
   const sourceText = await transcribeAudioChunk({
     sttAuth: params.sttAuth,
     pcm16: params.pcm16,

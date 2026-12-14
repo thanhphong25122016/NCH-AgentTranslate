@@ -66,6 +66,131 @@ export interface PcmCaptureHandle {
   sourceLabel: string;
 }
 
+export interface VadUtteranceCollector {
+  pushFrame: (pcm16Base64: string, rms: number, frameDurationMs: number) => void;
+  flushNow: () => void;
+  reset: () => void;
+}
+
+/**
+ * Pause-based Voice Activity Detection (VAD) utterance collector:
+ * - Keeps a rolling ~450ms pre-roll buffer so the first syllable is never clipped.
+ * - Adapts to ambient room/fan noise floor so silent background hum never triggers AI calls.
+ * - Buffers the ENTIRE spoken sentence smoothly and emits it ONLY after a natural pause (~1.05s)
+ *   or when reaching the max safety cap (~13s) for continuous conference speeches.
+ */
+export function createVadUtteranceCollector(params: {
+  onSpeechStateChange?: (speaking: boolean) => void;
+  onUtteranceReady: (pcmBase64Chunks: string[], peakRms: number, speechMs: number) => void;
+  silencePauseMs?: number;
+  maxUtteranceMs?: number;
+  minSpeechMs?: number;
+}): VadUtteranceCollector {
+  const silencePauseMs = params.silencePauseMs ?? 1050;
+  const maxUtteranceMs = params.maxUtteranceMs ?? 13000;
+  const minSpeechMs = params.minSpeechMs ?? 420;
+
+  let noiseFloor = 0.008;
+  let preRoll: Array<{ b64: string; ms: number }> = [];
+  let preRollMs = 0;
+
+  let activeChunks: string[] = [];
+  let utteranceMs = 0;
+  let speechMs = 0;
+  let trailingSilenceMs = 0;
+  let peakRms = 0;
+  let inSpeech = false;
+
+  const emitAndReset = () => {
+    const chunks = activeChunks;
+    const finalPeak = peakRms;
+    const finalSpeechMs = speechMs;
+
+    activeChunks = [];
+    utteranceMs = 0;
+    speechMs = 0;
+    trailingSilenceMs = 0;
+    peakRms = 0;
+    if (inSpeech) {
+      inSpeech = false;
+      params.onSpeechStateChange?.(false);
+    }
+
+    if (chunks.length > 0 && finalSpeechMs >= minSpeechMs && finalPeak >= 0.02) {
+      params.onUtteranceReady(chunks, finalPeak, finalSpeechMs);
+    }
+  };
+
+  return {
+    pushFrame(pcm16Base64: string, rms: number, frameDurationMs: number) {
+      const onsetThreshold = Math.max(0.018, Math.min(0.055, noiseFloor * 2.5));
+      const holdThreshold = Math.max(0.012, onsetThreshold * 0.7);
+
+      if (!inSpeech) {
+        if (rms >= onsetThreshold) {
+          inSpeech = true;
+          params.onSpeechStateChange?.(true);
+          // Prepend pre-roll so the very beginning of the first word is preserved cleanly
+          activeChunks = preRoll.map((p) => p.b64);
+          utteranceMs = preRollMs;
+          preRoll = [];
+          preRollMs = 0;
+
+          activeChunks.push(pcm16Base64);
+          utteranceMs += frameDurationMs;
+          speechMs = frameDurationMs;
+          trailingSilenceMs = 0;
+          peakRms = rms;
+        } else {
+          // Track ambient noise floor gently while quiet
+          noiseFloor = noiseFloor * 0.94 + Math.min(rms, 0.03) * 0.06;
+          preRoll.push({ b64: pcm16Base64, ms: frameDurationMs });
+          preRollMs += frameDurationMs;
+          while (preRollMs > 480 && preRoll.length > 1) {
+            const removed = preRoll.shift();
+            if (removed) preRollMs -= removed.ms;
+          }
+        }
+        return;
+      }
+
+      // Currently inside a spoken utterance
+      activeChunks.push(pcm16Base64);
+      utteranceMs += frameDurationMs;
+      if (rms > peakRms) peakRms = rms;
+
+      if (rms >= holdThreshold) {
+        speechMs += frameDurationMs;
+        trailingSilenceMs = 0;
+      } else {
+        trailingSilenceMs += frameDurationMs;
+      }
+
+      if (trailingSilenceMs >= silencePauseMs || utteranceMs >= maxUtteranceMs) {
+        emitAndReset();
+      }
+    },
+
+    flushNow() {
+      emitAndReset();
+    },
+
+    reset() {
+      preRoll = [];
+      preRollMs = 0;
+      activeChunks = [];
+      utteranceMs = 0;
+      speechMs = 0;
+      trailingSilenceMs = 0;
+      peakRms = 0;
+      if (inSpeech) {
+        inSpeech = false;
+        params.onSpeechStateChange?.(false);
+      }
+    },
+  };
+}
+
 /**
  * Captures live audio from either Microphone / Hall Mixer Line-in OR System/Tab Audio (Zoom/Teams/Meet),
  * resamples to 16kHz PCM16 mono chunks, and emits real-time waveform bars.
@@ -73,7 +198,7 @@ export interface PcmCaptureHandle {
 export async function startPcmAudioCapture(params: {
   sourceMode: AudioSourceMode;
   deviceId?: string;
-  onPcmChunk: (base64Pcm16: string, sampleRate: number) => void;
+  onPcmChunk: (base64Pcm16: string, sampleRate: number, rms: number, durationMs: number) => void;
   onLevels: (bars: number[]) => void;
   onEnded?: () => void;
 }): Promise<PcmCaptureHandle> {
@@ -146,7 +271,14 @@ export async function startPcmAudioCapture(params: {
     if (stopped || muted) return;
     const channelData = event.inputBuffer.getChannelData(0);
     const pcm16 = downsampleTo16kPcm(channelData, audioCtx.sampleRate);
-    params.onPcmChunk(int16ToBase64(pcm16), 16000);
+    let sumSq = 0;
+    for (let i = 0; i < pcm16.length; i++) {
+      const s = pcm16[i] / 32768;
+      sumSq += s * s;
+    }
+    const rms = pcm16.length > 0 ? Math.sqrt(sumSq / pcm16.length) : 0;
+    const durationMs = (pcm16.length / 16000) * 1000;
+    params.onPcmChunk(int16ToBase64(pcm16), 16000, rms, durationMs);
   };
 
   sourceNode.connect(analyser);

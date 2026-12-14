@@ -145,8 +145,8 @@ export function attachWebSocketHandler(
 
     try {
       const rms = computePcm16Rms(combined);
-      if (rms < 0.008) {
-        return; // Skip silence
+      if (rms < 0.016) {
+        return; // Skip ambient noise / silence
       }
 
       const sttProviderChoice: 'gemini' | 'openai' =
@@ -523,15 +523,15 @@ export function attachWebSocketHandler(
 
         const bridgeResult = startLiveBridgeIfApplicable();
 
-        // Background flush loop for Expert Pipeline or Live fallback chunked audio
+        // Background flush loop for Expert Pipeline or Live fallback chunked audio (wait for natural pause!)
         active.flushInterval = setInterval(() => {
           if (!active || active.liveConnected || active.pcmBuffers.length === 0) return;
           const elapsedSinceVoice = Date.now() - active.lastVoiceAt;
-          const threeHalfSecondsBytes = active.pcmSampleRate * 2 * 3.5;
-          if (active.pcmBytesQueued >= threeHalfSecondsBytes || elapsedSinceVoice > 1200) {
+          const maxUtteranceBytes = active.pcmSampleRate * 2 * 10.0;
+          if (active.pcmBytesQueued >= maxUtteranceBytes || elapsedSinceVoice > 1150) {
             void flushBufferedAudio(false);
           }
-        }, 600);
+        }, 400);
 
         send({
           type: 'session.ready',
@@ -579,7 +579,7 @@ export function attachWebSocketHandler(
         active.pcmSampleRate = msg.sampleRate || 16000;
         active.pcmBuffers.push(buf);
         active.pcmBytesQueued += buf.length;
-        if (computePcm16Rms(buf) >= 0.01) {
+        if (computePcm16Rms(buf) >= 0.018) {
           active.lastVoiceAt = Date.now();
         }
         break;

@@ -6,13 +6,16 @@ import {
   buildMedicalSystemInstruction,
   buildModelsDiscoveryUrl,
   buildOpenAIChatUrl,
+  buildVerbatimTranscriptionPrompt,
   classifyFailoverError,
   isGemini4TextModel,
   matchGlossaryTerms,
   normalizeClaudeModel,
   normalizeGeminiModel,
   resolveEffectiveApiFormat,
+  sanitizeVerbatimTranscript,
   SEED_GLOSSARY_TERMS,
+  selectRelevantGlossaryTerms,
   type GlossaryTerm,
 } from './index.js';
 
@@ -135,5 +138,37 @@ test('third-party API gateway URL builders and protocol auto-detection work clea
   assert.equal(
     resolveEffectiveApiFormat({ provider: 'claude', apiKey: 'sk-king123', baseUrl: 'https://api.kingofapi.store/v1' }),
     'openai'
+  );
+});
+
+test('selectRelevantGlossaryTerms and sanitizeVerbatimTranscript prevent PICU term hallucinations', () => {
+  const relevant = selectRelevantGlossaryTerms({
+    sourceText: 'hãy thử dịch cho tôi hội thảo chuyên ngành hô hấp',
+    sourceLang: 'vi',
+    targetLang: 'en',
+    terms: sampleTerms,
+  });
+  // Unrelated terms (Tetralogy of Fallot, ECMO, PICU) must NOT be injected!
+  assert.equal(relevant.length, 0);
+
+  const relevantMedical = selectRelevantGlossaryTerms({
+    sourceText: 'Bệnh nhi mắc Tứ chứng Fallot cần hỗ trợ ECMO tại PICU',
+    sourceLang: 'vi',
+    targetLang: 'en',
+    terms: sampleTerms,
+  });
+  assert.ok(relevantMedical.some((t) => t.sourceTerm === 'Tetralogy of Fallot'));
+  assert.ok(relevantMedical.some((t) => t.abbreviation === 'ECMO'));
+
+  const sttPrompt = buildVerbatimTranscriptionPrompt('vi');
+  assert.match(sttPrompt, /NGUYÊN VĂN/);
+  assert.ok(!sttPrompt.includes('Tetralogy of Fallot'));
+
+  assert.equal(sanitizeVerbatimTranscript('[im lặng]'), '');
+  assert.equal(sanitizeVerbatimTranscript('...'), '');
+  assert.equal(sanitizeVerbatimTranscript('Không có giọng nói.'), '');
+  assert.equal(
+    sanitizeVerbatimTranscript('"Hãy thử dịch cho tôi hội thảo chuyên ngành hô hấp"'),
+    'Hãy thử dịch cho tôi hội thảo chuyên ngành hô hấp'
   );
 });

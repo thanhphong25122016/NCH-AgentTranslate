@@ -74,6 +74,7 @@ export function createGeminiLiveBridge(params: {
       sourceLang: params.sourceLang,
       targetLang: params.targetLang,
       terms: params.glossaryTerms,
+      maxTerms: 0,
     });
 
     const isTranslateModel = modelName.includes('live-translate');
