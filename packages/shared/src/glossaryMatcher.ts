@@ -105,9 +105,14 @@ export function selectRelevantGlossaryTerms(params: {
     for (const tok of termTokens) {
       if (sourceTokens.has(tok)) matchedCount++;
     }
-    // Require strong overlap: either >= 2 meaningful tokens match OR >= 60% of a short term matches
-    if (matchedCount >= 2 || (termTokens.length <= 2 && matchedCount === termTokens.length)) {
-      partialHits.push({ term, score: matchedCount / termTokens.length + matchedCount * 0.1 });
+    const coverage = matchedCount / termTokens.length;
+    // Require strong coverage (>= 65% of the term's meaningful tokens, and at least 2 tokens for multi-word terms)
+    // so common syllables like "hội" + "hấp" in "hội thảo ... hô hấp" never pull in unrelated ARDS terms.
+    if (
+      (termTokens.length >= 2 && matchedCount >= 2 && coverage >= 0.65) ||
+      (termTokens.length === 1 && matchedCount === 1 && termTokens[0].length >= 4)
+    ) {
+      partialHits.push({ term, score: coverage + matchedCount * 0.1 });
     }
   }
 

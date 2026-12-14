@@ -146,16 +146,16 @@ test('selectRelevantGlossaryTerms and sanitizeVerbatimTranscript prevent PICU te
     sourceText: 'hãy thử dịch cho tôi hội thảo chuyên ngành hô hấp',
     sourceLang: 'vi',
     targetLang: 'en',
-    terms: sampleTerms,
+    terms: mockTerms,
   });
-  // Unrelated terms (Tetralogy of Fallot, ECMO, PICU) must NOT be injected!
+  // Unrelated terms (Tetralogy of Fallot, ARDS, ECMO, PICU) must NOT be injected!
   assert.equal(relevant.length, 0);
 
   const relevantMedical = selectRelevantGlossaryTerms({
     sourceText: 'Bệnh nhi mắc Tứ chứng Fallot cần hỗ trợ ECMO tại PICU',
     sourceLang: 'vi',
     targetLang: 'en',
-    terms: sampleTerms,
+    terms: mockTerms,
   });
   assert.ok(relevantMedical.some((t) => t.sourceTerm === 'Tetralogy of Fallot'));
   assert.ok(relevantMedical.some((t) => t.abbreviation === 'ECMO'));
