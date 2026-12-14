@@ -70,6 +70,7 @@ import {
 } from './lib/audioCapture';
 import { StreamingAudioPlayer } from './lib/audioPlayer';
 import { renderHighlightedMedicalText } from './lib/highlight';
+import { getNativeShellKind } from './lib/nativeHttp';
 import {
   callDirectGeminiAudioTranslate,
   executeStandaloneWithFailover,
@@ -1086,7 +1087,11 @@ const InterpreterWorkspace: React.FC = () => {
             className={`status-chip ${serverOnline ? '' : 'status-chip--offline'}`}
             title={
               runtimeMode === 'standalone'
-                ? 'Đang chạy độc lập trực tiếp trên trình duyệt (GitHub Pages / Cục bộ)'
+                ? getNativeShellKind() === 'desktop'
+                  ? 'Ứng dụng Desktop Windows/macOS — kết nối Native HTTP không bị chặn CORS'
+                  : getNativeShellKind() === 'mobile'
+                    ? 'Ứng dụng Mobile Android/iOS — kết nối Native HTTP không bị chặn CORS'
+                    : 'Đang chạy trên Trình duyệt Web (GitHub Pages)'
                 : 'Trạng thái máy chủ trung tâm'
             }
           >
@@ -1095,7 +1100,11 @@ const InterpreterWorkspace: React.FC = () => {
               ? lastLatencyMs
                 ? `${lastLatencyMs}ms · Kết nối tốt`
                 : runtimeMode === 'standalone'
-                  ? 'Chạy độc lập (Trình duyệt)'
+                  ? getNativeShellKind() === 'desktop'
+                    ? 'Ứng dụng Desktop (Không CORS)'
+                    : getNativeShellKind() === 'mobile'
+                      ? 'Ứng dụng Mobile (Không CORS)'
+                      : 'Chạy trên Web (Trình duyệt)'
                   : 'Máy chủ sẵn sàng'
               : 'Mất kết nối server'}
           </span>

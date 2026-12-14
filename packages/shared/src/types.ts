@@ -260,6 +260,16 @@ export function resolveEffectiveApiFormat(params: {
   return 'openai';
 }
 
+export function normalizeGatewayBaseUrl(baseUrl?: string): string {
+  const clean = (baseUrl ?? '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (/^https?:\/\//i.test(clean)) return clean;
+  if (/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(clean)) {
+    return `http://${clean}`;
+  }
+  return `https://${clean}`;
+}
+
 export function buildOpenAIChatUrl(baseUrl?: string, provider: AIProviderId = 'custom'): string {
   const defaultBase =
     provider === 'openai'
@@ -267,14 +277,14 @@ export function buildOpenAIChatUrl(baseUrl?: string, provider: AIProviderId = 'c
       : provider === 'grok'
         ? 'https://api.x.ai/v1'
         : 'http://localhost:11434/v1';
-  const clean = (baseUrl?.trim() || defaultBase).replace(/\/+$/, '');
+  const clean = normalizeGatewayBaseUrl(baseUrl) || defaultBase;
   if (/\/chat\/completions$/i.test(clean)) return clean;
   if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/chat/completions`;
   return `${clean}/v1/chat/completions`;
 }
 
 export function buildAnthropicMessagesUrl(baseUrl?: string): string {
-  const clean = (baseUrl?.trim() || 'https://api.anthropic.com').replace(/\/+$/, '');
+  const clean = normalizeGatewayBaseUrl(baseUrl) || 'https://api.anthropic.com';
   if (/\/messages$/i.test(clean)) return clean;
   if (/\/v1$/i.test(clean)) return `${clean}/messages`;
   return `${clean}/v1/messages`;
@@ -286,7 +296,7 @@ export function buildGeminiGenerateEndpoint(
   baseUrl?: string
 ): { url: string; headers: Record<string, string>; isCustomProxy: boolean } {
   const cleanModel = model.trim().replace(/^models\//, '');
-  const cleanBase = (baseUrl ?? '').trim().replace(/\/+$/, '');
+  const cleanBase = normalizeGatewayBaseUrl(baseUrl);
   const isCustomProxy =
     Boolean(cleanBase) && !cleanBase.toLowerCase().includes('generativelanguage.googleapis.com');
 
@@ -315,7 +325,8 @@ export function buildGeminiGenerateEndpoint(
 }
 
 export function buildModelsDiscoveryUrl(baseUrl: string, apiFormat?: ApiFormat): string {
-  const clean = baseUrl.trim().replace(/\/+$/, '');
+  const clean = normalizeGatewayBaseUrl(baseUrl);
+  if (!clean) return '';
   if (apiFormat === 'gemini' || clean.toLowerCase().includes('generativelanguage.googleapis.com')) {
     const prefix = /\/v1beta$/i.test(clean) ? clean : `${clean}/v1beta`;
     return `${prefix}/models`;

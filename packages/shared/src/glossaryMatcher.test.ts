@@ -97,6 +97,7 @@ test('classifyFailoverError distinguishes quota/rate-limit vs invalid key vs nor
 });
 
 test('third-party API gateway URL builders and protocol auto-detection work cleanly', () => {
+  assert.equal(buildOpenAIChatUrl('kingofapi.store'), 'https://kingofapi.store/v1/chat/completions');
   assert.equal(buildOpenAIChatUrl('https://api.kingofapi.store'), 'https://api.kingofapi.store/v1/chat/completions');
   assert.equal(buildOpenAIChatUrl('https://api.kingofapi.store/v1'), 'https://api.kingofapi.store/v1/chat/completions');
   assert.equal(

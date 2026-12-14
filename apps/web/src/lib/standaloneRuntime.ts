@@ -39,6 +39,7 @@ import {
   type UserAccount,
   type UserRole,
 } from '@nch/shared';
+import { isNativeNoCorsShell, smartFetch, type SmartFetchResponse } from './nativeHttp';
 
 const STORAGE_PREFIX = 'nch_standalone_v1_';
 const DEFAULT_ADMIN_USER = 'admin';
@@ -612,15 +613,16 @@ function isRouteMismatchError(err: unknown): boolean {
 function wrapDirectFetchError(err: unknown, url: string, customBaseUrl?: string): Error {
   const raw = err instanceof Error ? err.message : String(err);
   if (
+    !isNativeNoCorsShell() &&
     /failed to fetch|networkerror|load failed|cors/i.test(raw) &&
     customBaseUrl?.trim()
   ) {
     return new Error(
-      `Không thể gọi trực tiếp tới ${customBaseUrl.trim()} từ trình duyệt (${raw}). Nguyên nhân thường do sai Base URL hoặc cổng API bên thứ 3 chặn CORS trên trình duyệt Web — hãy kiểm tra đúng đường dẫn https://... hoặc kết nối Máy chủ nội bộ (Windows/Node Server) để gọi API không bị giới hạn CORS.`
+      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.4.0 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
     );
   }
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {
-    return new Error(`Lỗi mạng khi gọi ${url}: ${raw}`);
+    return new Error(`Lỗi kết nối tới ${url}: ${raw}`);
   }
   return err instanceof Error ? err : new Error(raw);
 }
@@ -648,9 +650,9 @@ async function callDirectGeminiFormat(
 ): Promise<string> {
   const model = creds.baseUrl?.trim() ? creds.model : normalizeGeminiModel(creds.model);
   const endpoint = buildGeminiGenerateEndpoint(model, creds.apiKey, creds.baseUrl);
-  let res: Response;
+  let res: SmartFetchResponse;
   try {
-    res = await fetch(endpoint.url, {
+    res = await smartFetch(endpoint.url, {
       method: 'POST',
       headers: endpoint.headers,
       body: JSON.stringify({
@@ -688,9 +690,9 @@ async function callDirectAnthropicFormat(
   if (creds.baseUrl?.trim() && creds.apiKey) {
     headers.Authorization = `Bearer ${creds.apiKey}`;
   }
-  let res: Response;
+  let res: SmartFetchResponse;
   try {
-    res = await fetch(url, {
+    res = await smartFetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -727,9 +729,9 @@ async function callDirectOpenAIFormat(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (creds.apiKey) headers.Authorization = `Bearer ${creds.apiKey}`;
 
-  let res: Response;
+  let res: SmartFetchResponse;
   try {
-    res = await fetch(url, {
+    res = await smartFetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -836,16 +838,13 @@ export async function discoverStandaloneGatewayModels(params: {
 
   const endpoint = buildModelsDiscoveryUrl(cleanBase, formatHint);
   const headers: Record<string, string> = { Accept: 'application/json' };
-  let fetchUrl = endpoint;
+  const key = (params.apiKey ?? '').trim();
 
-  if (params.apiKey?.trim()) {
-    const key = params.apiKey.trim();
-    if (formatHint === 'gemini' && cleanBase.includes('generativelanguage.googleapis.com')) {
-      const sep = fetchUrl.includes('?') ? '&' : '?';
-      fetchUrl = `${fetchUrl}${sep}key=${encodeURIComponent(key)}`;
-    } else {
+  if (key) {
+    if (!(formatHint === 'gemini' && cleanBase.includes('generativelanguage.googleapis.com'))) {
       headers.Authorization = `Bearer ${key}`;
       headers['x-api-key'] = key;
+      headers['x-goog-api-key'] = key;
       if (formatHint === 'anthropic') {
         headers['anthropic-version'] = '2023-06-01';
         headers['anthropic-dangerous-direct-browser-access'] = 'true';
@@ -853,40 +852,59 @@ export async function discoverStandaloneGatewayModels(params: {
     }
   }
 
-  try {
-    const res = await fetch(fetchUrl, { method: 'GET', headers });
-    if (!res.ok) {
-      const body = await res.text();
-      return {
-        ok: false,
-        models: [],
-        endpoint,
-        error: `Cổng API trả về lỗi (${res.status}): ${body.slice(0, 220)}`,
-      };
+  const tryEndpoints = Array.from(
+    new Set([
+      endpoint,
+      endpoint.replace(/\/v1\/models$/i, '/models'),
+    ])
+  );
+
+  let lastStatusError = '';
+  for (const candidateUrl of tryEndpoints) {
+    let fetchUrl = candidateUrl;
+    if (key && formatHint === 'gemini' && cleanBase.includes('generativelanguage.googleapis.com')) {
+      const sep = fetchUrl.includes('?') ? '&' : '?';
+      fetchUrl = `${fetchUrl}${sep}key=${encodeURIComponent(key)}`;
     }
+    try {
+      const res = await smartFetch(fetchUrl, { method: 'GET', headers, timeoutMs: 25_000 });
+      if (!res.ok) {
+        const body = await res.text();
+        lastStatusError = `Cổng API trả về lỗi (${res.status}): ${body.slice(0, 220)}`;
+        if (res.status === 404 || res.status === 405) continue;
+        return { ok: false, models: [], endpoint: candidateUrl, error: lastStatusError };
+      }
 
-    const payload = (await res.json()) as {
-      data?: Array<{ id?: string; name?: string }>;
-      models?: Array<{ id?: string; name?: string }>;
-    };
-    const rawList = Array.isArray(payload.data)
-      ? payload.data
-      : Array.isArray(payload.models)
-        ? payload.models
-        : [];
-    const models = Array.from(
-      new Set(
-        rawList
-          .map((item) => (item.id || item.name || '').replace(/^models\//, '').trim())
-          .filter(Boolean)
-      )
-    ).sort();
+      const payload = (await res.json()) as {
+        data?: Array<{ id?: string; name?: string }>;
+        models?: Array<{ id?: string; name?: string }>;
+      };
+      const rawList = Array.isArray(payload.data)
+        ? payload.data
+        : Array.isArray(payload.models)
+          ? payload.models
+          : [];
+      const models = Array.from(
+        new Set(
+          rawList
+            .map((item) => (item.id || item.name || '').replace(/^models\//, '').trim())
+            .filter(Boolean)
+        )
+      ).sort();
 
-    return { ok: true, models, endpoint };
-  } catch (err) {
-    const wrapped = wrapDirectFetchError(err, endpoint, cleanBase);
-    return { ok: false, models: [], endpoint, error: wrapped.message };
+      return { ok: true, models, endpoint: candidateUrl };
+    } catch (err) {
+      const wrapped = wrapDirectFetchError(err, candidateUrl, cleanBase);
+      return { ok: false, models: [], endpoint: candidateUrl, error: wrapped.message };
+    }
   }
+
+  return {
+    ok: false,
+    models: [],
+    endpoint,
+    error: lastStatusError || 'Không tải được danh sách Model từ cổng API.',
+  };
 }
 
 export async function callDirectGeminiAudioTranslate(params: {
@@ -923,9 +941,9 @@ export async function callDirectGeminiAudioTranslate(params: {
   const model = params.baseUrl?.trim() ? params.model : normalizeGeminiModel(params.model);
   const endpoint = buildGeminiGenerateEndpoint(model, params.apiKey, params.baseUrl);
 
-  let res: Response;
+  let res: SmartFetchResponse;
   try {
-    res = await fetch(endpoint.url, {
+    res = await smartFetch(endpoint.url, {
       method: 'POST',
       headers: endpoint.headers,
       body: JSON.stringify({

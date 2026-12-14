@@ -94,7 +94,7 @@ export function registerApiRoutes(
   app.get('/api/health', async () => ({
     status: 'ok',
     service: 'NCH-AgentTranslate',
-    version: '1.3.1',
+    version: '1.4.0',
     timestamp: new Date().toISOString(),
     activeRooms: roomManager.listActiveRooms().length,
   }));
