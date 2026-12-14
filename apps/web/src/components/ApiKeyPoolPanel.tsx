@@ -63,15 +63,23 @@ const GATEWAY_PRESETS: GatewayPreset[] = [
   {
     id: 'kingofapi-gemini',
     label: 'KingOfAPI · Gemini 4 Neon',
-    baseUrl: 'https://kingofapi.store/v1',
+    baseUrl: 'https://api.kingofapi.store',
     model: 'gemini-4-neon',
     apiFormat: 'auto',
     keyLabel: 'KingOfAPI Gemini 4 Neon',
   },
   {
-    id: 'kingofapi-claude',
+    id: 'kingofapi-claude55',
+    label: 'KingOfAPI · Claude Sonnet 5.5',
+    baseUrl: 'https://api.kingofapi.store',
+    model: 'claude-sonnet-5-5',
+    apiFormat: 'auto',
+    keyLabel: 'KingOfAPI Claude Sonnet 5.5',
+  },
+  {
+    id: 'kingofapi-claude46',
     label: 'KingOfAPI · Claude Sonnet 4.6',
-    baseUrl: 'https://kingofapi.store/v1',
+    baseUrl: 'https://api.kingofapi.store',
     model: 'claude-sonnet-4-6',
     apiFormat: 'auto',
     keyLabel: 'KingOfAPI Claude Sonnet 4.6',
@@ -118,7 +126,7 @@ const createDefaultWizard = (settings: AppSettings | null): WizardFormState => (
   provider: 'custom',
   label: '',
   apiKey: '',
-  baseUrl: 'https://kingofapi.store/v1',
+  baseUrl: 'https://api.kingofapi.store',
   model: settings?.providers.custom.model || 'gemini-4-neon',
   apiFormat: 'auto',
   showSecret: false,
@@ -196,7 +204,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
     patchWizard(scope, {
       provider: pid,
       model: defaultModel,
-      baseUrl: pid === 'custom' ? wizards[scope].baseUrl || 'https://kingofapi.store/v1' : '',
+      baseUrl: pid === 'custom' ? wizards[scope].baseUrl || 'https://api.kingofapi.store' : '',
       apiFormat: 'auto',
     });
     setDiscoverNotices((prev) => ({ ...prev, [scope]: undefined }));
@@ -240,7 +248,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
         ...prev,
         [scope]: {
           ok: false,
-          text: 'Hãy nhập Base URL (VD: https://kingofapi.store/v1) trước khi tải Model.',
+          text: 'Hãy nhập Base URL (VD: https://api.kingofapi.store) trước khi tải Model.',
         },
       }));
       return;
@@ -310,7 +318,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
     if (w.provider === 'custom' && !cleanBase) {
       setBanner({
         type: 'error',
-        text: 'Vui lòng nhập Base URL cổng API (VD: https://kingofapi.store/v1).',
+        text: 'Vui lòng nhập Base URL cổng API (VD: https://api.kingofapi.store).',
       });
       return;
     }
@@ -648,7 +656,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     Các cổng ngoài như <code>kingofapi.store</code> thường chặn kết nối trực tiếp từ
                     trình duyệt (lỗi CORS <code>Failed to fetch</code>). Để dùng{' '}
                     <strong>KingOfAPI không bị chặn CORS</strong>, bạn chỉ cần mở bằng{' '}
-                    <strong>Ứng dụng cài đặt Windows (.exe) hoặc Android (.apk) v1.4.0</strong>!
+                    <strong>Ứng dụng cài đặt Windows (.exe) hoặc Android (.apk) v1.4.1</strong>!
                   </div>
                   <a
                     href={RELEASES_URL}
@@ -657,7 +665,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     className="btn btn--primary btn--sm"
                     style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
                   >
-                    <Download size={13} /> Tải bản Windows / APK v1.4.0
+                    <Download size={13} /> Tải bản Windows / APK v1.4.1
                   </a>
                 </div>
               )}
@@ -673,7 +681,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                   id={`input-baseurl-${scope}`}
                   value={w.baseUrl}
                   onChange={(e) => patchWizard(scope, { baseUrl: e.target.value })}
-                  placeholder="VD: https://kingofapi.store/v1"
+                  placeholder="VD: https://api.kingofapi.store"
                 />
               </div>
             )}
@@ -760,7 +768,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                 onClick={() =>
                   patchWizard(scope, {
                     provider: 'custom',
-                    baseUrl: 'https://kingofapi.store/v1',
+                    baseUrl: 'https://api.kingofapi.store',
                     model: 'gemini-4-neon',
                     label: 'KingOfAPI Gemini 4 Neon',
                   })
@@ -853,7 +861,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                   <input
                     value={w.baseUrl}
                     onChange={(e) => patchWizard(scope, { baseUrl: e.target.value })}
-                    placeholder="VD: https://kingofapi.store/v1"
+                    placeholder="VD: https://api.kingofapi.store"
                   />
                 </div>
               )}
@@ -1071,7 +1079,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
               rel="noreferrer"
               style={{ color: '#1d4ed8', fontWeight: 700 }}
             >
-              bản Windows (.exe) hoặc Android (.apk) v1.4.0
+              bản Windows (.exe) hoặc Android (.apk) v1.4.1
             </a>{' '}
             hoặc nhập địa chỉ Máy chủ nội bộ ở phía trên.
           </span>

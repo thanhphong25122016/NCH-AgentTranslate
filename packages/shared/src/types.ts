@@ -312,11 +312,8 @@ export function buildGeminiGenerateEndpoint(
   }
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (apiKey) {
-    headers['x-goog-api-key'] = apiKey;
-    if (isCustomProxy) {
-      headers.Authorization = `Bearer ${apiKey}`;
-    }
+  if (apiKey && isCustomProxy) {
+    headers.Authorization = `Bearer ${apiKey}`;
   }
   const url = `${prefix}/models/${encodeURIComponent(cleanModel)}:generateContent${
     apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''

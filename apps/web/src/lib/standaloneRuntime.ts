@@ -618,7 +618,7 @@ function wrapDirectFetchError(err: unknown, url: string, customBaseUrl?: string)
     customBaseUrl?.trim()
   ) {
     return new Error(
-      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.4.0 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
+      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.4.1 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
     );
   }
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {
@@ -680,15 +680,27 @@ async function callDirectAnthropicFormat(
   userPrompt: string
 ): Promise<string> {
   const url = buildAnthropicMessagesUrl(creds.baseUrl);
-  const model = creds.baseUrl?.trim() ? creds.model : normalizeClaudeModel(creds.model);
+  const isOfficialAnthropic =
+    !creds.baseUrl?.trim() || creds.baseUrl.toLowerCase().includes('api.anthropic.com');
+  const model = isOfficialAnthropic ? normalizeClaudeModel(creds.model) : creds.model;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'x-api-key': creds.apiKey,
     'anthropic-version': '2023-06-01',
-    'anthropic-dangerous-direct-browser-access': 'true',
   };
-  if (creds.baseUrl?.trim() && creds.apiKey) {
-    headers.Authorization = `Bearer ${creds.apiKey}`;
+  if (isOfficialAnthropic) {
+    headers['x-api-key'] = creds.apiKey;
+    headers['anthropic-dangerous-direct-browser-access'] = 'true';
+  } else if (isNativeNoCorsShell()) {
+    // Native Desktop/Mobile has zero CORS preflight restrictions; send both auth headers
+    if (creds.apiKey) {
+      headers['x-api-key'] = creds.apiKey;
+      headers.Authorization = `Bearer ${creds.apiKey}`;
+    }
+  } else {
+    // In Web browsers, keep headers minimal to maximize CORS preflight compatibility on third-party gateways
+    if (creds.apiKey) {
+      headers['x-api-key'] = creds.apiKey;
+    }
   }
   let res: SmartFetchResponse;
   try {
@@ -790,8 +802,20 @@ export async function callDirectBrowserAI(
   try {
     return await runByFormat(primaryFormat);
   } catch (primaryErr) {
-    // On custom third-party gateways in 'auto' mode, retry alternate protocol on 404/405 route mismatch
     const hasCustomBase = Boolean(creds.baseUrl?.trim());
+    const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+    const isCorsErr = /cors|failed to fetch|networkerror|load failed/i.test(primaryMsg);
+
+    // If an Anthropic/Gemini preflight failed on a custom gateway in Web browser, try minimal-header OpenAI format too!
+    if (hasCustomBase && isCorsErr && primaryFormat !== 'openai') {
+      try {
+        return await callDirectOpenAIFormat(creds, systemInstruction, userPrompt);
+      } catch {
+        // rethrow primary error below
+      }
+    }
+
+    // On custom third-party gateways in 'auto' mode, retry alternate protocol on 404/405 route mismatch
     const isAuto = !creds.apiFormat || creds.apiFormat === 'auto';
     if (hasCustomBase && isAuto && isRouteMismatchError(primaryErr)) {
       const modelLower = (creds.model || '').toLowerCase();
@@ -828,29 +852,44 @@ export async function discoverStandaloneGatewayModels(params: {
     return { ok: false, models: [], endpoint: '', error: 'Vui lòng nhập Base URL cổng API trước.' };
   }
 
+  const isOfficialGoogle = cleanBase.toLowerCase().includes('generativelanguage.googleapis.com');
+  const isOfficialAnthropic = cleanBase.toLowerCase().includes('api.anthropic.com');
   const formatHint: ResolvedApiFormat =
-    params.apiFormat === 'gemini' ||
-    cleanBase.toLowerCase().includes('generativelanguage.googleapis.com')
+    params.apiFormat === 'gemini' || isOfficialGoogle
       ? 'gemini'
-      : params.apiFormat === 'anthropic' || cleanBase.toLowerCase().includes('api.anthropic.com')
+      : params.apiFormat === 'anthropic' || isOfficialAnthropic
         ? 'anthropic'
         : 'openai';
 
   const endpoint = buildModelsDiscoveryUrl(cleanBase, formatHint);
-  const headers: Record<string, string> = { Accept: 'application/json' };
   const key = (params.apiKey ?? '').trim();
 
-  if (key) {
-    if (!(formatHint === 'gemini' && cleanBase.includes('generativelanguage.googleapis.com'))) {
-      headers.Authorization = `Bearer ${key}`;
-      headers['x-api-key'] = key;
-      headers['x-goog-api-key'] = key;
-      if (formatHint === 'anthropic') {
-        headers['anthropic-version'] = '2023-06-01';
-        headers['anthropic-dangerous-direct-browser-access'] = 'true';
+  // Keep headers minimal in Web browsers so third-party gateways don't reject CORS preflight on unknown headers!
+  const buildHeaders = (style: 'bearer' | 'anthropic' | 'all'): Record<string, string> => {
+    const h: Record<string, string> = {};
+    if (!key) return h;
+    if (isOfficialGoogle) return h; // uses ?key=
+    if (style === 'bearer') {
+      h.Authorization = `Bearer ${key}`;
+    } else if (style === 'anthropic') {
+      h['x-api-key'] = key;
+      h['anthropic-version'] = '2023-06-01';
+      if (isOfficialAnthropic) {
+        h['anthropic-dangerous-direct-browser-access'] = 'true';
       }
+    } else {
+      h.Authorization = `Bearer ${key}`;
+      h['x-api-key'] = key;
+      h['anthropic-version'] = '2023-06-01';
     }
-  }
+    return h;
+  };
+
+  const primaryHeaders = isOfficialAnthropic
+    ? buildHeaders('anthropic')
+    : isNativeNoCorsShell()
+      ? buildHeaders('all')
+      : buildHeaders('bearer');
 
   const tryEndpoints = Array.from(
     new Set([
@@ -862,12 +901,26 @@ export async function discoverStandaloneGatewayModels(params: {
   let lastStatusError = '';
   for (const candidateUrl of tryEndpoints) {
     let fetchUrl = candidateUrl;
-    if (key && formatHint === 'gemini' && cleanBase.includes('generativelanguage.googleapis.com')) {
+    if (key && isOfficialGoogle) {
       const sep = fetchUrl.includes('?') ? '&' : '?';
       fetchUrl = `${fetchUrl}${sep}key=${encodeURIComponent(key)}`;
     }
     try {
-      const res = await smartFetch(fetchUrl, { method: 'GET', headers, timeoutMs: 25_000 });
+      let res = await smartFetch(fetchUrl, {
+        method: 'GET',
+        headers: primaryHeaders,
+        timeoutMs: 25_000,
+      });
+
+      // If bearer auth returned 401/403 on a gateway expecting x-api-key, retry once with anthropic headers
+      if ((res.status === 401 || res.status === 403) && key && !isOfficialGoogle && !isOfficialAnthropic) {
+        res = await smartFetch(fetchUrl, {
+          method: 'GET',
+          headers: buildHeaders('anthropic'),
+          timeoutMs: 25_000,
+        });
+      }
+
       if (!res.ok) {
         const body = await res.text();
         lastStatusError = `Cổng API trả về lỗi (${res.status}): ${body.slice(0, 220)}`;
