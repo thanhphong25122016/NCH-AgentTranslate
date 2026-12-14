@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildAnthropicMessagesUrl,
+  buildGeminiGenerateEndpoint,
   buildMedicalSystemInstruction,
+  buildModelsDiscoveryUrl,
+  buildOpenAIChatUrl,
   classifyFailoverError,
+  isGemini4TextModel,
   matchGlossaryTerms,
+  normalizeClaudeModel,
   normalizeGeminiModel,
+  resolveEffectiveApiFormat,
   SEED_GLOSSARY_TERMS,
   type GlossaryTerm,
 } from './index.js';
@@ -65,13 +72,20 @@ test('matchGlossaryTerms highlights Latin, abbreviation, and CJK medical terms',
   assert.ok(zhNames.includes('儿科重症监护室'));
 });
 
-test('normalizeGeminiModel upgrades retired Gemini 2.x/3.5-flash IDs to active models', () => {
+test('normalizeGeminiModel & normalizeClaudeModel upgrade retired IDs and detect Gemini 4', () => {
   assert.equal(normalizeGeminiModel('gemini-2.5-flash'), 'gemini-3.5-flash-lite');
   assert.equal(normalizeGeminiModel('models/gemini-2.5-flash'), 'gemini-3.5-flash-lite');
   assert.equal(normalizeGeminiModel('gemini-2.0-flash'), 'gemini-3.5-flash-lite');
   assert.equal(normalizeGeminiModel('gemini-3.5-flash'), 'gemini-3.6-flash');
-  assert.equal(normalizeGeminiModel('gemini-3.8-flash'), 'gemini-3.8-flash');
+  assert.equal(normalizeGeminiModel('gemini-4-neon'), 'gemini-4-neon');
   assert.equal(normalizeGeminiModel(''), 'gemini-3.5-flash-lite');
+
+  assert.equal(normalizeClaudeModel('claude-sonnet-4-5'), 'claude-sonnet-4-6');
+  assert.equal(normalizeClaudeModel('claude-sonnet-5-5'), 'claude-sonnet-5-5');
+
+  assert.equal(isGemini4TextModel('gemini-4-neon'), true);
+  assert.equal(isGemini4TextModel('gemini-4-live-translate'), false);
+  assert.equal(isGemini4TextModel('gemini-3.5-flash-lite'), false);
 });
 
 test('classifyFailoverError distinguishes quota/rate-limit vs invalid key vs normal errors', () => {
@@ -80,4 +94,45 @@ test('classifyFailoverError distinguishes quota/rate-limit vs invalid key vs nor
   assert.equal(classifyFailoverError('Gemini API lỗi (401): API key not valid'), 'error');
   assert.equal(classifyFailoverError('CLAUDE API lỗi (403): invalid_api_key'), 'error');
   assert.equal(classifyFailoverError('Network timeout DNS failed'), null);
+});
+
+test('third-party API gateway URL builders and protocol auto-detection work cleanly', () => {
+  assert.equal(buildOpenAIChatUrl('https://api.kingofapi.store'), 'https://api.kingofapi.store/v1/chat/completions');
+  assert.equal(buildOpenAIChatUrl('https://api.kingofapi.store/v1'), 'https://api.kingofapi.store/v1/chat/completions');
+  assert.equal(
+    buildOpenAIChatUrl('https://api.kingofapi.store/v1/chat/completions'),
+    'https://api.kingofapi.store/v1/chat/completions'
+  );
+
+  assert.equal(buildAnthropicMessagesUrl('https://api.kingofapi.store'), 'https://api.kingofapi.store/v1/messages');
+  assert.equal(buildAnthropicMessagesUrl('https://api.kingofapi.store/v1'), 'https://api.kingofapi.store/v1/messages');
+
+  const gemCustom = buildGeminiGenerateEndpoint('gemini-4-neon', 'sk-king-123', 'https://api.kingofapi.store');
+  assert.equal(gemCustom.isCustomProxy, true);
+  assert.equal(
+    gemCustom.url,
+    'https://api.kingofapi.store/v1beta/models/gemini-4-neon:generateContent?key=sk-king-123'
+  );
+  assert.equal(gemCustom.headers.Authorization, 'Bearer sk-king-123');
+
+  assert.equal(buildModelsDiscoveryUrl('https://api.kingofapi.store/v1'), 'https://api.kingofapi.store/v1/models');
+  assert.equal(buildModelsDiscoveryUrl('https://api.kingofapi.store'), 'https://api.kingofapi.store/v1/models');
+
+  // Auto-detection for third-party sk-* Gemini key vs official AIza* key
+  assert.equal(
+    resolveEffectiveApiFormat({ provider: 'gemini', apiKey: 'sk-king123', baseUrl: 'https://api.kingofapi.store/v1' }),
+    'openai'
+  );
+  assert.equal(
+    resolveEffectiveApiFormat({ provider: 'gemini', apiKey: 'AIzaSyOfficial123' }),
+    'gemini'
+  );
+  assert.equal(
+    resolveEffectiveApiFormat({ provider: 'claude', apiKey: 'sk-ant-123' }),
+    'anthropic'
+  );
+  assert.equal(
+    resolveEffectiveApiFormat({ provider: 'claude', apiKey: 'sk-king123', baseUrl: 'https://api.kingofapi.store/v1' }),
+    'openai'
+  );
 });

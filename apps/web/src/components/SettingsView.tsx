@@ -132,10 +132,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) => setEngineMode(e.target.value as EngineMode)}
             >
               <option value="live_direct">
-                Live Siêu tốc (Gemini 4 Live Translate / OpenAI Realtime)
+                Live Siêu tốc (Gemini 4 Live Translate / OpenAI Realtime — tự động nhận cổng bên thứ 3 nếu có)
               </option>
               <option value="expert_pipeline">
-                Chuyên gia Y khoa (Tách bước Nghe + Dịch bằng Claude / GPT / Gemini / Grok)
+                Chuyên gia Y khoa (Dịch bằng Claude / Gemini 4 Neon / GPT / Cổng API bên thứ 3)
               </option>
             </select>
           </div>
@@ -148,7 +148,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 disabled={!currentUser}
                 onChange={(e) => setLiveProvider(e.target.value as 'gemini' | 'openai')}
               >
-                <option value="gemini">Google Gemini (gemini-4-live-translate — Khuyên dùng)</option>
+                <option value="gemini">Google Gemini (gemini-4-live-translate / Gemini 4 Neon)</option>
                 <option value="openai">OpenAI Realtime (gpt-realtime-2.1-mini)</option>
               </select>
             </div>
@@ -161,9 +161,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   disabled={!currentUser}
                   onChange={(e) => setSttProvider(e.target.value as SttProviderId)}
                 >
-                  <option value="gemini">Google Gemini Audio (Khuyên dùng, nhận tiếng Việt chuẩn)</option>
+                  <option value="gemini">Google Gemini Audio (Nhận tiếng Việt chuẩn, dùng Key Gemini)</option>
                   <option value="openai">OpenAI Transcribe (gpt-4o-mini-transcribe)</option>
-                  <option value="browser">Nhận diện trình duyệt (Miễn phí, ghép được với Claude/Grok)</option>
+                  <option value="browser">Nhận diện trình duyệt (Miễn phí, ghép tốt với KingOfAPI / Claude / Gemini Neon)</option>
                 </select>
               </div>
               <div className="field">

@@ -1,12 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Download,
   ExternalLink,
+  Globe,
   KeyRound,
   Lock,
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   ShieldCheck,
   Trash2,
   UserCheck,
@@ -15,6 +20,7 @@ import {
 import {
   AI_PROVIDER_CATALOG,
   type AIProviderId,
+  type ApiFormat,
   type ApiKeyPoolOverview,
   type ApiKeyScope,
   type AppSettings,
@@ -23,7 +29,14 @@ import {
 } from '@nch/shared';
 import { api, getRuntimeMode } from '../lib/api';
 
-const PROVIDER_ORDER: AIProviderId[] = ['gemini', 'openai', 'claude', 'grok', 'custom'];
+const PROVIDER_ORDER: AIProviderId[] = ['gemini', 'claude', 'openai', 'grok', 'custom'];
+
+const API_FORMAT_LABELS: Record<ApiFormat, string> = {
+  auto: 'Tự động nhận diện (Khuyên dùng)',
+  openai: 'Chuẩn OpenAI (/v1/chat/completions)',
+  anthropic: 'Chuẩn Anthropic Claude (/v1/messages)',
+  gemini: 'Chuẩn Google Gemini (:generateContent)',
+};
 
 interface ApiKeyPoolPanelProps {
   currentUser: UserAccount | null;
@@ -38,9 +51,19 @@ interface DraftAddState {
   label: string;
   apiKey: string;
   baseUrl: string;
+  model: string;
+  apiFormat: ApiFormat;
+  showGateway: boolean;
 }
 
-const emptyDraft = (): DraftAddState => ({ label: '', apiKey: '', baseUrl: '' });
+const emptyDraft = (pid?: AIProviderId): DraftAddState => ({
+  label: '',
+  apiKey: '',
+  baseUrl: '',
+  model: '',
+  apiFormat: 'auto',
+  showGateway: pid === 'custom',
+});
 
 export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
   currentUser,
@@ -58,8 +81,14 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
 
   // Per-(scope:provider) add form drafts
   const [drafts, setDrafts] = useState<Record<string, DraftAddState>>({});
+  const [modelInputs, setModelInputs] = useState<Partial<Record<AIProviderId, string>>>({});
   const [addingBucket, setAddingBucket] = useState<string | null>(null);
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
+  const [discoveringBucket, setDiscoveringBucket] = useState<string | null>(null);
+  const [discoveredModels, setDiscoveredModels] = useState<Record<string, string[]>>({});
+  const [discoverMessages, setDiscoverMessages] = useState<
+    Record<string, { ok: boolean; text: string }>
+  >({});
   const [keyTestResults, setKeyTestResults] = useState<
     Record<string, { ok: boolean; message: string; latencyMs: number; sample?: string }>
   >({});
@@ -88,14 +117,23 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
     void loadPool();
   }, [currentUser?.id, currentUser?.role]);
 
+  useEffect(() => {
+    if (!settings) return;
+    const next: Partial<Record<AIProviderId, string>> = {};
+    for (const pid of PROVIDER_ORDER) {
+      next[pid] = settings.providers[pid]?.model ?? AI_PROVIDER_CATALOG[pid].defaultTextModel;
+    }
+    setModelInputs(next);
+  }, [settings]);
+
   const getDraft = (scope: ApiKeyScope, pid: AIProviderId): DraftAddState =>
-    drafts[`${scope}:${pid}`] ?? emptyDraft();
+    drafts[`${scope}:${pid}`] ?? emptyDraft(pid);
 
   const patchDraft = (scope: ApiKeyScope, pid: AIProviderId, patch: Partial<DraftAddState>) => {
     const k = `${scope}:${pid}`;
     setDrafts((prev) => ({
       ...prev,
-      [k]: { ...(prev[k] ?? emptyDraft()), ...patch },
+      [k]: { ...(prev[k] ?? emptyDraft(pid)), ...patch },
     }));
   };
 
@@ -111,9 +149,94 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
     }
   };
 
+  const handleApiKeyInputChange = (scope: ApiKeyScope, pid: AIProviderId, value: string) => {
+    const trimmed = value.trim();
+    const cur = getDraft(scope, pid);
+    const patch: Partial<DraftAddState> = { apiKey: value };
+    // Auto-expand third-party Base URL section if user pastes a third-party sk-... key into Gemini
+    if (
+      pid === 'gemini' &&
+      trimmed.startsWith('sk-') &&
+      !cur.showGateway
+    ) {
+      patch.showGateway = true;
+    }
+    patchDraft(scope, pid, patch);
+  };
+
+  const handleDiscoverModels = async (scope: ApiKeyScope, pid: AIProviderId) => {
+    const bucket = `${scope}:${pid}`;
+    const draft = getDraft(scope, pid);
+    const effectiveBase =
+      draft.baseUrl.trim() || (pid === 'custom' ? settings?.providers.custom.baseUrl || '' : '');
+
+    if (pid === 'custom' && !effectiveBase) {
+      setDiscoverMessages((prev) => ({
+        ...prev,
+        [bucket]: {
+          ok: false,
+          text: 'Hãy dán Base URL của cổng API (VD: https://.../v1) trước khi bấm Tải Model.',
+        },
+      }));
+      return;
+    }
+
+    setDiscoveringBucket(bucket);
+    setDiscoverMessages((prev) => {
+      const copy = { ...prev };
+      delete copy[bucket];
+      return copy;
+    });
+    try {
+      const res = await api.discoverModels({
+        baseUrl: effectiveBase || undefined,
+        apiKey: draft.apiKey.trim() || undefined,
+        apiFormat: draft.apiFormat,
+        provider: pid,
+      });
+      if (res.ok && res.models.length > 0) {
+        setDiscoveredModels((prev) => ({ ...prev, [bucket]: res.models }));
+        setDiscoverMessages((prev) => ({
+          ...prev,
+          [bucket]: {
+            ok: true,
+            text: `Tìm thấy ${res.models.length} model từ ${res.endpoint}. Hãy chọn model bên dưới!`,
+          },
+        }));
+      } else if (res.ok) {
+        setDiscoverMessages((prev) => ({
+          ...prev,
+          [bucket]: {
+            ok: false,
+            text: `Kết nối được ${res.endpoint} nhưng không trả về danh sách model — bạn có thể tự gõ tên model (VD: gemini-4-neon, claude-sonnet-4-6).`,
+          },
+        }));
+      } else {
+        setDiscoverMessages((prev) => ({
+          ...prev,
+          [bucket]: {
+            ok: false,
+            text: res.error || 'Không tải được danh sách Model từ cổng API.',
+          },
+        }));
+      }
+    } catch (err) {
+      setDiscoverMessages((prev) => ({
+        ...prev,
+        [bucket]: {
+          ok: false,
+          text: err instanceof Error ? err.message : 'Lỗi tải danh sách Model.',
+        },
+      }));
+    } finally {
+      setDiscoveringBucket(null);
+    }
+  };
+
   const handleAddKey = async (scope: ApiKeyScope, pid: AIProviderId) => {
     const draft = getDraft(scope, pid);
     const cleanKey = draft.apiKey.trim();
+    const cleanBaseUrl = draft.baseUrl.trim();
     if (!cleanKey && pid !== 'custom') {
       setBanner({
         type: 'error',
@@ -121,6 +244,21 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
       });
       return;
     }
+    if (pid === 'gemini' && cleanKey.startsWith('sk-') && !cleanBaseUrl) {
+      patchDraft(scope, pid, { showGateway: true });
+      setBanner({
+        type: 'error',
+        text: 'Key bắt đầu bằng "sk-" là Key từ cổng bên thứ 3 (như KingOfAPI), không phải Key gốc AIza... của Google AI Studio. Vui lòng dán thêm Base URL của nhà cung cấp vào ô "Base URL cổng API" bên dưới rồi bấm Thêm Key.',
+      });
+      return;
+    }
+
+    const effectiveModel =
+      draft.model.trim() ||
+      modelInputs[pid]?.trim() ||
+      settings?.providers[pid]?.model ||
+      AI_PROVIDER_CATALOG[pid].defaultTextModel;
+
     const bucket = `${scope}:${pid}`;
     setAddingBucket(bucket);
     setBanner(null);
@@ -130,15 +268,20 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
         provider: pid,
         label: draft.label.trim() || undefined,
         apiKey: cleanKey,
-        model: settings?.providers[pid]?.model,
-        baseUrl: pid === 'custom' ? draft.baseUrl.trim() || settings?.providers.custom.baseUrl : undefined,
+        model: effectiveModel,
+        baseUrl:
+          cleanBaseUrl ||
+          (pid === 'custom' ? settings?.providers.custom.baseUrl : undefined),
+        apiFormat: cleanBaseUrl || pid === 'custom' ? draft.apiFormat : 'auto',
       });
-      patchDraft(scope, pid, emptyDraft());
+      patchDraft(scope, pid, emptyDraft(pid));
       setBanner({
         type: 'info',
-        text: `Đã thêm "${created.label}" vào ${
+        text: `Đã thêm "${created.label}" (${created.model || effectiveModel}${
+          created.baseUrl ? ` · ${created.baseUrl}` : ''
+        }) vào ${
           scope === 'admin' ? 'API Quản trị mặc định' : 'API User bổ sung'
-        }. Hệ thống sẽ tự động xoay sang Key này khi cần dự phòng hạn mức.`,
+        }. Hãy bấm nút "Kiểm tra" ngay bên cạnh Key vừa thêm để xác nhận kết nối!`,
       });
       await refreshAll();
     } catch (err) {
@@ -225,15 +368,17 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
   };
 
   const handleChangeProviderModel = async (pid: AIProviderId, model: string) => {
+    const clean = model.trim();
+    if (!clean) return;
     setSavingModelFor(pid);
     try {
       const updated = await api.updateSettings({
-        providerUpdates: { [pid]: { model } },
+        providerUpdates: { [pid]: { model: clean } },
       });
       onSettingsUpdated?.(updated);
       setBanner({
         type: 'info',
-        text: `Đã đổi mô hình mặc định ${AI_PROVIDER_CATALOG[pid].name} sang ${model}.`,
+        text: `Đã đổi mô hình mặc định ${AI_PROVIDER_CATALOG[pid].name} sang "${clean}".`,
       });
     } catch (err) {
       setBanner({
@@ -328,7 +473,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
             color: '#b91c1c',
             borderColor: '#fecaca',
           }}
-          title={key.lastError || 'Key không hợp lệ hoặc bị thu hồi'}
+          title={key.lastError || 'Key không hợp lệ hoặc sai Base URL / tên Model'}
         >
           Lỗi Key
         </span>
@@ -353,7 +498,15 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
           const effectiveSource = pool?.effectiveSourceByProvider[pid] ?? 'none';
           const draft = getDraft(scope, pid);
           const bucketId = `${scope}:${pid}`;
-          const currentModel = settings?.providers[pid]?.model ?? meta.defaultTextModel;
+          const savedModel = settings?.providers[pid]?.model ?? meta.defaultTextModel;
+          const inputModel = modelInputs[pid] ?? savedModel;
+          const modelChanged = inputModel.trim() !== '' && inputModel.trim() !== savedModel;
+          const liveModels = discoveredModels[bucketId] ?? [];
+          const combinedModels = Array.from(new Set([...liveModels, ...meta.availableTextModels]));
+          const datalistId = `models-${scope}-${pid}`;
+          const discoverNote = discoverMessages[bucketId];
+          const isThirdPartyKeyHint =
+            pid === 'gemini' && draft.apiKey.trim().startsWith('sk-') && !draft.baseUrl.trim();
 
           return (
             <div
@@ -424,20 +577,42 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                 </div>
               )}
 
-              {/* Provider default model selector (shown in Admin section or User section for convenience) */}
+              {/* Editable default model combobox (pick from suggestions OR type any third-party model ID!) */}
               <div className="field">
-                <label>Mô hình mặc định</label>
-                <select
-                  value={currentModel}
-                  disabled={savingModelFor === pid}
-                  onChange={(e) => void handleChangeProviderModel(pid, e.target.value)}
-                >
-                  {meta.availableTextModels.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
+                <label>Mô hình mặc định (chọn gợi ý hoặc gõ trực tiếp mã Model)</label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    list={datalistId}
+                    value={inputModel}
+                    disabled={savingModelFor === pid}
+                    onChange={(e) =>
+                      setModelInputs((prev) => ({ ...prev, [pid]: e.target.value }))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && modelChanged) {
+                        e.preventDefault();
+                        void handleChangeProviderModel(pid, inputModel);
+                      }
+                    }}
+                    placeholder={`VD: ${meta.defaultTextModel}`}
+                    style={{ flex: 1, fontSize: 12.5 }}
+                  />
+                  {modelChanged && (
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--sm"
+                      disabled={savingModelFor === pid}
+                      onClick={() => void handleChangeProviderModel(pid, inputModel)}
+                    >
+                      <Save size={12} /> Lưu
+                    </button>
+                  )}
+                </div>
+                <datalist id={datalistId}>
+                  {combinedModels.map((m) => (
+                    <option key={m} value={m} />
                   ))}
-                </select>
+                </datalist>
               </div>
 
               {/* Existing Key Pool List (supports unlimited keys per provider with automatic failover) */}
@@ -490,6 +665,58 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                           {renderKeyStatusChip(k)}
                         </div>
 
+                        {/* Show per-key model, custom gateway Base URL, and API format badges */}
+                        {(k.model || k.baseUrl || (k.apiFormat && k.apiFormat !== 'auto')) && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              gap: 6,
+                              flexWrap: 'wrap',
+                              fontSize: 11,
+                              color: '#475569',
+                            }}
+                          >
+                            {k.model && (
+                              <span
+                                style={{
+                                  padding: '1px 6px',
+                                  borderRadius: 5,
+                                  background: '#e0f2fe',
+                                  color: '#0369a1',
+                                }}
+                              >
+                                Model: <strong>{k.model}</strong>
+                              </span>
+                            )}
+                            {k.baseUrl && (
+                              <span
+                                style={{
+                                  padding: '1px 6px',
+                                  borderRadius: 5,
+                                  background: '#f3e8ff',
+                                  color: '#6b21a8',
+                                  maxWidth: '100%',
+                                  wordBreak: 'break-all',
+                                }}
+                              >
+                                Cổng: {k.baseUrl}
+                              </span>
+                            )}
+                            {k.apiFormat && k.apiFormat !== 'auto' && (
+                              <span
+                                style={{
+                                  padding: '1px 6px',
+                                  borderRadius: 5,
+                                  background: '#fef3c7',
+                                  color: '#92400e',
+                                }}
+                              >
+                                Chuẩn: {k.apiFormat.toUpperCase()}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
                         <div
                           style={{
                             display: 'flex',
@@ -501,7 +728,6 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                         >
                           <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
                             Đã dùng: <strong>{k.usageCount}</strong> lần
-                            {k.lastError ? ` • ${k.lastError.slice(0, 65)}` : ''}
                           </span>
                           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                             <button
@@ -545,16 +771,31 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                           </div>
                         </div>
 
+                        {k.lastError && !testRes && (
+                          <div
+                            className="notice-banner notice-banner--error"
+                            style={{ padding: '5px 8px', fontSize: 11.5, lineHeight: 1.45 }}
+                          >
+                            <span>Lỗi gần nhất: {k.lastError}</span>
+                          </div>
+                        )}
+
                         {testRes && (
                           <div
                             className={`notice-banner ${testRes.ok ? '' : 'notice-banner--error'}`}
-                            style={{ padding: '5px 8px', fontSize: 11.5 }}
+                            style={{ padding: '5px 8px', fontSize: 11.5, lineHeight: 1.45 }}
                           >
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                              {testRes.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
-                              {testRes.message}
-                              {testRes.ok && ` (${testRes.latencyMs}ms)`}
-                              {testRes.sample ? ` — "${testRes.sample}"` : ''}
+                            <span style={{ display: 'inline-flex', alignItems: 'flex-start', gap: 5 }}>
+                              {testRes.ok ? (
+                                <CheckCircle2 size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                              ) : (
+                                <XCircle size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                              )}
+                              <span>
+                                {testRes.message}
+                                {testRes.ok && ` (${testRes.latencyMs}ms)`}
+                                {testRes.sample ? ` — "${testRes.sample}"` : ''}
+                              </span>
                             </span>
                           </div>
                         )}
@@ -564,7 +805,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                 </div>
               )}
 
-              {/* Add another API key form */}
+              {/* Add another API key form (supports both Official Keys and Third-Party Gateway Keys!) */}
               <div
                 style={{
                   borderTop: '1px dashed var(--border-subtle)',
@@ -574,7 +815,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                   gap: 7,
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                   <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-secondary)' }}>
                     Thêm API Key {scope === 'admin' ? 'quản trị' : 'cá nhân'} ({meta.keyPrefixHint})
                   </label>
@@ -598,25 +839,16 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                 <input
                   value={draft.label}
                   onChange={(e) => patchDraft(scope, pid, { label: e.target.value })}
-                  placeholder={`Tên gợi nhớ (VD: ${meta.name} #${providerKeys.length + 1})`}
+                  placeholder={`Tên gợi nhớ (VD: ${pid === 'custom' ? 'KingOfAPI Gemini 4 Neon' : `${meta.name} #${providerKeys.length + 1}`})`}
                   style={{ fontSize: 12.5 }}
                 />
-
-                {pid === 'custom' && (
-                  <input
-                    value={draft.baseUrl}
-                    onChange={(e) => patchDraft(scope, pid, { baseUrl: e.target.value })}
-                    placeholder="Base URL (VD: http://localhost:11434/v1)"
-                    style={{ fontSize: 12.5 }}
-                  />
-                )}
 
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     id={`input-add-${scope}-${pid}`}
                     type="password"
                     value={draft.apiKey}
-                    onChange={(e) => patchDraft(scope, pid, { apiKey: e.target.value })}
+                    onChange={(e) => handleApiKeyInputChange(scope, pid, e.target.value)}
                     placeholder={`Dán API Key ${meta.name} mới vào đây...`}
                     style={{ flex: 1, fontSize: 12.5 }}
                   />
@@ -631,6 +863,147 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     {addingBucket === bucketId ? 'Đang thêm...' : 'Thêm Key'}
                   </button>
                 </div>
+
+                {/* Auto-hint if user pasted a third-party sk-... key into Google Gemini */}
+                {isThirdPartyKeyHint && (
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      padding: '6px 8px',
+                      borderRadius: 7,
+                      background: '#fffbeb',
+                      border: '1px solid #fcd34d',
+                      color: '#92400e',
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    Phát hiện Key dạng <code>sk-...</code> (từ bên thứ 3 như KingOfAPI, không phải
+                    Key gốc <code>AIza...</code> của Google). Hãy dán thêm{' '}
+                    <strong>Base URL cổng API</strong> bên dưới để kết nối thành công!
+                  </div>
+                )}
+
+                {/* Toggleable Third-Party Gateway configuration (always open on 'custom') */}
+                {pid !== 'custom' && (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    style={{
+                      alignSelf: 'flex-start',
+                      padding: '3px 8px',
+                      fontSize: 11.5,
+                      background: draft.showGateway ? '#f3e8ff' : 'transparent',
+                      color: draft.showGateway ? '#6b21a8' : 'var(--ink-muted)',
+                      borderColor: draft.showGateway ? '#d8b4fe' : 'var(--border-subtle)',
+                    }}
+                    onClick={() =>
+                      patchDraft(scope, pid, { showGateway: !draft.showGateway })
+                    }
+                  >
+                    <Globe size={12} />
+                    Dùng cổng API bên thứ 3 (KingOfAPI / OpenRouter / Base URL riêng)
+                    {draft.showGateway ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                  </button>
+                )}
+
+                {(pid === 'custom' || draft.showGateway) && (
+                  <div
+                    style={{
+                      padding: '9px 10px',
+                      borderRadius: 9,
+                      background: '#faf5ff',
+                      border: '1px solid #e9d5ff',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 7,
+                    }}
+                  >
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <input
+                        id={`input-baseurl-${scope}-${pid}`}
+                        value={draft.baseUrl}
+                        onChange={(e) => patchDraft(scope, pid, { baseUrl: e.target.value })}
+                        placeholder={
+                          pid === 'custom'
+                            ? 'Base URL (VD: https://api.kingofapi.store/v1 hoặc https://.../v1)'
+                            : 'Base URL cổng bên thứ 3 (để trống nếu dùng Key chính hãng)'
+                        }
+                        style={{ flex: 1, minWidth: 180, fontSize: 12 }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        style={{ padding: '4px 9px', fontSize: 11.5 }}
+                        disabled={discoveringBucket === bucketId}
+                        onClick={() => void handleDiscoverModels(scope, pid)}
+                        title="Tự động đọc danh sách mã Model từ cổng API (/models)"
+                      >
+                        <Download size={12} />
+                        {discoveringBucket === bucketId ? 'Đang tải...' : 'Tải Model'}
+                      </button>
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                      <select
+                        value={draft.apiFormat}
+                        onChange={(e) =>
+                          patchDraft(scope, pid, { apiFormat: e.target.value as ApiFormat })
+                        }
+                        style={{ fontSize: 12 }}
+                        title="Định dạng giao tiếp API của nhà cung cấp"
+                      >
+                        {(Object.keys(API_FORMAT_LABELS) as ApiFormat[]).map((fmt) => (
+                          <option key={fmt} value={fmt}>
+                            {API_FORMAT_LABELS[fmt]}
+                          </option>
+                        ))}
+                      </select>
+
+                      <input
+                        list={datalistId}
+                        value={draft.model}
+                        onChange={(e) => patchDraft(scope, pid, { model: e.target.value })}
+                        placeholder={`Mã Model riêng (VD: ${meta.defaultTextModel})`}
+                        style={{ fontSize: 12 }}
+                      />
+                    </div>
+
+                    {discoverNote && (
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          padding: '5px 8px',
+                          borderRadius: 6,
+                          background: discoverNote.ok ? '#ecfdf5' : '#fef2f2',
+                          color: discoverNote.ok ? '#065f46' : '#b91c1c',
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        {discoverNote.text}
+                      </div>
+                    )}
+
+                    {liveModels.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <label style={{ fontSize: 11, color: '#6b21a8', fontWeight: 600 }}>
+                          Chọn nhanh Model từ cổng API ({liveModels.length} model):
+                        </label>
+                        <select
+                          value={draft.model}
+                          onChange={(e) => patchDraft(scope, pid, { model: e.target.value })}
+                          style={{ fontSize: 12 }}
+                        >
+                          <option value="">-- Chọn mã Model tìm được --</option>
+                          {liveModels.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           );
@@ -655,6 +1028,23 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
         </div>
       )}
 
+      {/* Helpful third-party API Gateway guide banner */}
+      <div
+        className="notice-banner"
+        style={{ background: '#f5f3ff', borderColor: '#ddd6fe', color: '#4c1d95' }}
+      >
+        <span>
+          <Globe size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+          <strong>Hỗ trợ API Key bên thứ 3 (KingOfAPI, OpenRouter, One-API, New-API...):</strong>{' '}
+          Bạn có thể dùng thẻ <strong>Cổng API bên thứ 3</strong> hoặc bấm{' '}
+          <em>"Dùng cổng API bên thứ 3"</em> ngay trong thẻ <strong>Google Gemini</strong> /{' '}
+          <strong>Anthropic Claude</strong>, dán <strong>Base URL</strong> +{' '}
+          <strong>API Key</strong> rồi bấm <strong>Tải Model</strong> để chọn đúng mã{' '}
+          <code>gemini-4-neon</code>, <code>claude-sonnet-4-6</code>... Hệ thống tự nhận diện
+          chuẩn OpenAI / Claude / Gemini!
+        </span>
+      </div>
+
       {isStandalone && (
         <div
           className="notice-banner"
@@ -662,9 +1052,10 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
         >
           <span>
             <strong>Chế độ Độc lập trên thiết bị này:</strong> Danh sách tài khoản và kho API Key
-            được lưu trực tiếp trên thiết bị/trình duyệt hiện tại. Để Quản trị nhập Key 1 lần và
-            chia sẻ bảo mật cho nhiều điện thoại / máy tính khác nhau cùng lúc, hãy kết nối{' '}
-            <strong>Máy chủ Trung tâm Bệnh viện</strong> trong mục Địa chỉ Máy chủ phía trên.
+            được lưu trực tiếp trên thiết bị/trình duyệt hiện tại. Nếu một cổng API bên thứ 3 chặn
+            truy cập trực tiếp từ trình duyệt Web (lỗi CORS), hãy chạy kèm{' '}
+            <strong>Máy chủ Trung tâm Bệnh viện</strong> (Windows/Node Server) để gọi API ổn định
+            100% và chia sẻ bảo mật cho nhiều thiết bị cùng lúc.
           </span>
         </div>
       )}
@@ -683,9 +1074,9 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                   <>
                     Chứa danh sách API Key dùng chung do <strong>Quản trị viên</strong> cấu hình sẵn
                     (mã hóa <strong>AES-256-GCM</strong> trên máy chủ). Bạn có thể thêm{' '}
-                    <strong>nhiều API Key cho cùng một hãng</strong> (VD: 2–5 Key Gemini) để khi
-                    Key đang dùng hết hạn mức (429/Quota), hệ thống tự động chuyển sang Key tiếp
-                    theo. Các user đăng nhập sẽ mặc định được dùng nhưng{' '}
+                    <strong>nhiều API Key cho cùng một hãng</strong> (VD: 2–5 Key Gemini / Claude /
+                    KingOfAPI) để khi Key đang dùng hết hạn mức (429/Quota), hệ thống tự động chuyển
+                    sang Key tiếp theo. Các user đăng nhập sẽ mặc định được dùng nhưng{' '}
                     <strong>hoàn toàn không xem được Key</strong>.
                   </>
                 ) : (
@@ -772,7 +1163,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
               <p className="page-desc">
                 <KeyRound size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
                 Cho phép tài khoản của bạn tự thêm <strong>nhiều API Key riêng</strong> cho từng
-                hãng AI để tự động xoay vòng khi hết hạn mức.{' '}
+                hãng AI (chính hãng hoặc cổng API bên thứ 3) để tự động xoay vòng khi hết hạn mức.{' '}
                 <strong>
                   Nếu bạn chưa thêm API User bổ sung, hệ thống mặc định chạy bằng API Quản trị ở
                   Phần 1.

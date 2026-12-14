@@ -550,3 +550,166 @@ test('2-Tier API Key Pools: strict guest lock, hidden Admin keys for users, pers
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Third-Party API Gateway (KingOfAPI / OpenRouter): custom baseUrl, apiFormat, Gemini 4 Neon, Claude, and model discovery', async () => {
+  const http = await import('node:http');
+  const receivedRequests: Array<{ url: string; auth: string; model?: string }> = [];
+
+  const mockGateway = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const auth = String(req.headers.authorization || req.headers['x-api-key'] || '');
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        receivedRequests.push({ url: req.url, auth });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: 'gemini-4-neon' },
+              { id: 'claude-sonnet-4-6' },
+              { id: 'claude-sonnet-5-5' },
+            ],
+          })
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { model?: string };
+        receivedRequests.push({ url: req.url, auth, model: parsed.model });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: `Tứ chứng Fallot (qua ${parsed.model})`,
+                },
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+
+  await new Promise<void>((resolve) => mockGateway.listen(0, '127.0.0.1', () => resolve()));
+  const address = mockGateway.address() as { port: number };
+  const gatewayBaseUrl = `http://127.0.0.1:${address.port}/v1`;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nch-gateway-'));
+  const { app } = await createAppServer({
+    dataDir: tmpDir,
+    dbPath: path.join(tmpDir, 'gateway.db'),
+    masterKey: crypto.randomBytes(32),
+    webDistDir: path.join(tmpDir, 'nonexistent'),
+  });
+
+  try {
+    // Guest cannot call model discovery
+    const guestDiscover = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys/discover-models',
+      payload: { baseUrl: gatewayBaseUrl, apiKey: 'sk-king-test-1234' },
+    });
+    assert.equal(guestDiscover.statusCode, 401);
+
+    const adminLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username: DEFAULT_ADMIN_USERNAME, password: DEFAULT_ADMIN_PASSWORD },
+    });
+    const adminHeaders = { authorization: `Bearer ${adminLogin.json().token}` };
+
+    // 1. Live model discovery against the third-party gateway
+    const discoverRes = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys/discover-models',
+      headers: adminHeaders,
+      payload: { baseUrl: gatewayBaseUrl, apiKey: 'sk-king-test-1234' },
+    });
+    assert.equal(discoverRes.statusCode, 200);
+    const discoverJson = discoverRes.json();
+    assert.equal(discoverJson.ok, true);
+    assert.ok(discoverJson.models.includes('gemini-4-neon'));
+    assert.ok(discoverJson.models.includes('claude-sonnet-4-6'));
+
+    // 2. Add a third-party Gemini 4 Neon key under 'gemini' provider with custom Base URL
+    const addGeminiProxy = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: adminHeaders,
+      payload: {
+        scope: 'admin',
+        provider: 'gemini',
+        label: 'KingOfAPI Gemini 4 Neon',
+        apiKey: 'sk-king-gemini-neon-key',
+        model: 'gemini-4-neon',
+        baseUrl: gatewayBaseUrl,
+        apiFormat: 'auto',
+      },
+    });
+    assert.equal(addGeminiProxy.statusCode, 200);
+    const geminiProxyKey = addGeminiProxy.json();
+    assert.equal(geminiProxyKey.model, 'gemini-4-neon');
+    assert.equal(geminiProxyKey.baseUrl, gatewayBaseUrl);
+    assert.equal(geminiProxyKey.apiFormat, 'auto');
+
+    // Test connection -> auto-routes third-party proxy via OpenAI /v1/chat/completions!
+    const testGeminiProxy = await app.inject({
+      method: 'POST',
+      url: `/api/api-keys/${geminiProxyKey.id}/test`,
+      headers: adminHeaders,
+      payload: {},
+    });
+    assert.equal(testGeminiProxy.statusCode, 200);
+    const testGeminiJson = testGeminiProxy.json();
+    assert.equal(testGeminiJson.ok, true);
+    assert.match(testGeminiJson.sampleReply, /gemini-4-neon/);
+
+    // 3. Add a third-party Claude key under 'custom' provider
+    const addCustomClaude = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: adminHeaders,
+      payload: {
+        scope: 'admin',
+        provider: 'custom',
+        label: 'KingOfAPI Claude Sonnet',
+        apiKey: 'sk-king-claude-key',
+        model: 'claude-sonnet-4-6',
+        baseUrl: gatewayBaseUrl,
+        apiFormat: 'openai',
+      },
+    });
+    assert.equal(addCustomClaude.statusCode, 200);
+    const customClaudeKey = addCustomClaude.json();
+    assert.equal(customClaudeKey.apiFormat, 'openai');
+
+    // Translate medical text via the third-party custom gateway key
+    const translateRes = await app.inject({
+      method: 'POST',
+      url: '/api/translate/text',
+      headers: adminHeaders,
+      payload: {
+        text: 'Tetralogy of Fallot',
+        sourceLang: 'en',
+        targetLang: 'vi',
+        provider: 'custom',
+      },
+    });
+    assert.equal(translateRes.statusCode, 200);
+    assert.match(translateRes.json().translatedText, /claude-sonnet-4-6/);
+    assert.ok(receivedRequests.some((r) => r.model === 'gemini-4-neon'));
+    assert.ok(receivedRequests.some((r) => r.model === 'claude-sonnet-4-6'));
+  } finally {
+    await app.close();
+    await new Promise<void>((resolve) => mockGateway.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

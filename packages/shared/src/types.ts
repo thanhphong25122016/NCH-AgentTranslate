@@ -86,7 +86,7 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
     id: 'gemini',
     name: 'Google Gemini',
     descriptionVi:
-      'Mặc định — Hỗ trợ nghe-dịch trực tiếp Gemini 4 Live Translate và Gemini 3.5 Flash-Lite (có gói miễn phí thử nghiệm) nạp thẳng Bộ từ điển Y khoa.',
+      'Mặc định — Hỗ trợ Gemini 3.5 Flash-Lite (miễn phí), Gemini 4 Neon/Hydrogen/Carbon và Gemini 4 Live Translate. Có thể dán Key gốc hoặc Key qua cổng thứ 3 (nhập thêm Base URL).',
     supportsDirectAudio: true,
     supportsStt: true,
     supportsTextTranslation: true,
@@ -95,18 +95,20 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
     defaultTextModel: 'gemini-3.5-flash-lite',
     availableTextModels: [
       'gemini-3.5-flash-lite',
+      'gemini-4-neon',
+      'gemini-4-hydrogen',
+      'gemini-4-carbon',
       'gemini-3.6-flash',
       'gemini-3.8-flash',
-      'gemini-4-hydrogen',
     ],
     keyGuideUrl: 'https://aistudio.google.com/apikey',
-    keyPrefixHint: 'AIza...',
+    keyPrefixHint: 'AIza... hoặc sk-...',
   },
   openai: {
     id: 'openai',
     name: 'OpenAI GPT',
     descriptionVi:
-      'Hỗ trợ nghe giọng nói thời gian thực (gpt-live-transcribe / gpt-realtime-2.1) và dịch thuật y khoa chính xác bằng GPT.',
+      'Hỗ trợ nghe giọng nói thời gian thực (gpt-live-transcribe / gpt-realtime-2.1) và dịch thuật y khoa chính xác bằng GPT. Hỗ trợ nhập Base URL trung gian nếu dùng key bên thứ 3.',
     supportsDirectAudio: true,
     supportsStt: true,
     supportsTextTranslation: true,
@@ -121,14 +123,20 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
     id: 'claude',
     name: 'Anthropic Claude',
     descriptionVi:
-      'Văn phong dịch Y học tiếng Việt tự nhiên, học thuật nhất. Kết hợp với bộ thu nhận giọng nói (Gemini / OpenAI / Trình duyệt).',
+      'Văn phong dịch Y học tiếng Việt tự nhiên, học thuật nhất (Claude 4.6 / 5.5). Hỗ trợ cả API gốc Anthropic và API mua qua cổng bên thứ 3 (nhập Base URL).',
     supportsDirectAudio: false,
     supportsStt: false,
     supportsTextTranslation: true,
-    defaultTextModel: 'claude-sonnet-4-5',
-    availableTextModels: ['claude-sonnet-4-5', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
+    defaultTextModel: 'claude-sonnet-4-6',
+    availableTextModels: [
+      'claude-sonnet-4-6',
+      'claude-sonnet-5-5',
+      'claude-haiku-5-5',
+      'claude-opus-5-5',
+      'claude-opus-4-6',
+    ],
     keyGuideUrl: 'https://console.anthropic.com/settings/keys',
-    keyPrefixHint: 'sk-ant-...',
+    keyPrefixHint: 'sk-ant-... hoặc sk-...',
   },
   grok: {
     id: 'grok',
@@ -145,16 +153,26 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
   },
   custom: {
     id: 'custom',
-    name: 'Tùy chỉnh (OpenAI-Compatible)',
+    name: 'Cổng API bên thứ 3 (KingOfAPI · OpenRouter · Nội bộ)',
     descriptionVi:
-      'Kết nối máy chủ AI nội bộ bệnh viện (Ollama, vLLM, LM Studio) hoặc cổng OpenAI-compatible bất kỳ.',
+      'Dùng cho API Key mua từ nhà cung cấp bên thứ 3 (KingOfAPI, OpenRouter, One-API, New-API...) hỗ trợ Gemini 4 Neon, Claude, GPT hoặc máy chủ nội bộ Ollama/vLLM.',
     supportsDirectAudio: false,
     supportsStt: false,
     supportsTextTranslation: true,
-    defaultTextModel: 'qwen2.5:14b',
-    availableTextModels: ['qwen2.5:14b', 'gemma3:12b', 'llama3.3:70b'],
-    keyGuideUrl: 'https://ollama.com/',
-    keyPrefixHint: 'Tùy chọn',
+    defaultTextModel: 'gemini-4-neon',
+    availableTextModels: [
+      'gemini-4-neon',
+      'gemini-4-hydrogen',
+      'gemini-3.5-flash-lite',
+      'claude-sonnet-4-6',
+      'claude-sonnet-5-5',
+      'claude-haiku-5-5',
+      'claude-opus-5-5',
+      'gpt-4.1-mini',
+      'qwen2.5:14b',
+    ],
+    keyGuideUrl: 'https://kingofapi.store/docs/api/guides/quickstart',
+    keyPrefixHint: 'sk-... (kèm Base URL)',
   },
 };
 
@@ -166,6 +184,13 @@ const DEPRECATED_GEMINI_MODEL_MIGRATIONS: Record<string, string> = {
   'gemini-1.5-flash': 'gemini-3.5-flash-lite',
   'gemini-1.5-pro': 'gemini-3.8-flash',
   'gemini-3.5-flash': 'gemini-3.6-flash',
+  'gemini-4-argon': 'gemini-4-carbon',
+};
+
+const DEPRECATED_CLAUDE_MODEL_MIGRATIONS: Record<string, string> = {
+  'claude-sonnet-4-5': 'claude-sonnet-4-6',
+  'claude-3-7-sonnet-latest': 'claude-sonnet-4-6',
+  'claude-3-5-haiku-latest': 'claude-haiku-5-5',
 };
 
 /**
@@ -176,6 +201,130 @@ export function normalizeGeminiModel(model?: string): string {
   const clean = (model ?? '').trim().replace(/^models\//, '');
   if (!clean) return AI_PROVIDER_CATALOG.gemini.defaultTextModel;
   return DEPRECATED_GEMINI_MODEL_MIGRATIONS[clean] ?? clean;
+}
+
+export function normalizeClaudeModel(model?: string): string {
+  const clean = (model ?? '').trim();
+  if (!clean) return AI_PROVIDER_CATALOG.claude.defaultTextModel;
+  return DEPRECATED_CLAUDE_MODEL_MIGRATIONS[clean] ?? clean;
+}
+
+/** Gemini 4 text/multimodal models (Neon, Hydrogen, Carbon) omit sampling params like temperature. */
+export function isGemini4TextModel(model?: string): boolean {
+  const clean = (model ?? '').trim().toLowerCase().replace(/^models\//, '');
+  return clean.startsWith('gemini-4-') && !clean.includes('live');
+}
+
+export type ApiFormat = 'auto' | 'openai' | 'anthropic' | 'gemini';
+export type ResolvedApiFormat = 'openai' | 'anthropic' | 'gemini';
+
+/**
+ * Determines which wire protocol to use for an API Key (supports both official APIs and
+ * third-party relays/aggregators like KingOfAPI, OpenRouter, One-API, New-API, LiteLLM).
+ */
+export function resolveEffectiveApiFormat(params: {
+  provider: AIProviderId;
+  apiKey?: string;
+  baseUrl?: string;
+  apiFormat?: ApiFormat;
+}): ResolvedApiFormat {
+  if (params.apiFormat && params.apiFormat !== 'auto') {
+    return params.apiFormat;
+  }
+  const base = (params.baseUrl ?? '').trim().toLowerCase();
+  const key = (params.apiKey ?? '').trim();
+
+  if (!base) {
+    if (params.provider === 'gemini') return 'gemini';
+    if (params.provider === 'claude') return 'anthropic';
+    return 'openai';
+  }
+
+  if (base.includes('/chat/completions')) return 'openai';
+  if (base.includes('/messages') || base.includes('/anthropic')) return 'anthropic';
+  if (base.includes('/v1beta') || base.includes('generativelanguage.googleapis.com')) {
+    return 'gemini';
+  }
+
+  // Third-party relay with custom Base URL:
+  // Keys starting with "sk-" (standard One-API/OpenRouter/KingOfAPI keys) usually use OpenAI /v1/chat/completions
+  // for Gemini models, while Claude gateways often serve /v1/messages or /v1/chat/completions.
+  if (params.provider === 'gemini') {
+    if (key.startsWith('AIza')) return 'gemini';
+    return 'openai';
+  }
+  if (params.provider === 'claude') {
+    if (base.endsWith('/v1') && !key.startsWith('sk-ant-')) return 'openai';
+    return 'anthropic';
+  }
+  return 'openai';
+}
+
+export function buildOpenAIChatUrl(baseUrl?: string, provider: AIProviderId = 'custom'): string {
+  const defaultBase =
+    provider === 'openai'
+      ? 'https://api.openai.com/v1'
+      : provider === 'grok'
+        ? 'https://api.x.ai/v1'
+        : 'http://localhost:11434/v1';
+  const clean = (baseUrl?.trim() || defaultBase).replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/chat/completions`;
+  return `${clean}/v1/chat/completions`;
+}
+
+export function buildAnthropicMessagesUrl(baseUrl?: string): string {
+  const clean = (baseUrl?.trim() || 'https://api.anthropic.com').replace(/\/+$/, '');
+  if (/\/messages$/i.test(clean)) return clean;
+  if (/\/v1$/i.test(clean)) return `${clean}/messages`;
+  return `${clean}/v1/messages`;
+}
+
+export function buildGeminiGenerateEndpoint(
+  model: string,
+  apiKey: string,
+  baseUrl?: string
+): { url: string; headers: Record<string, string>; isCustomProxy: boolean } {
+  const cleanModel = model.trim().replace(/^models\//, '');
+  const cleanBase = (baseUrl ?? '').trim().replace(/\/+$/, '');
+  const isCustomProxy =
+    Boolean(cleanBase) && !cleanBase.toLowerCase().includes('generativelanguage.googleapis.com');
+
+  let prefix = 'https://generativelanguage.googleapis.com/v1beta';
+  if (cleanBase) {
+    if (/\/v1beta$/i.test(cleanBase) || /\/v1$/i.test(cleanBase)) {
+      prefix = cleanBase;
+    } else if (/\/models$/i.test(cleanBase)) {
+      prefix = cleanBase.replace(/\/models$/i, '');
+    } else {
+      prefix = `${cleanBase}/v1beta`;
+    }
+  }
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiKey) {
+    headers['x-goog-api-key'] = apiKey;
+    if (isCustomProxy) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+  }
+  const url = `${prefix}/models/${encodeURIComponent(cleanModel)}:generateContent${
+    apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''
+  }`;
+  return { url, headers, isCustomProxy };
+}
+
+export function buildModelsDiscoveryUrl(baseUrl: string, apiFormat?: ApiFormat): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (apiFormat === 'gemini' || clean.toLowerCase().includes('generativelanguage.googleapis.com')) {
+    const prefix = /\/v1beta$/i.test(clean) ? clean : `${clean}/v1beta`;
+    return `${prefix}/models`;
+  }
+  const stripped = clean
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/messages$/i, '');
+  if (/\/v\d+(beta)?$/i.test(stripped)) return `${stripped}/models`;
+  return `${stripped}/v1/models`;
 }
 
 export type ApiKeyScope = 'admin' | 'user';
@@ -191,6 +340,7 @@ export interface ManagedApiKey {
   maskedKey: string;
   model?: string;
   baseUrl?: string;
+  apiFormat?: ApiFormat;
   enabled: boolean;
   priority: number;
   status: ApiKeyHealthStatus;

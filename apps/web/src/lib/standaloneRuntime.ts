@@ -1,13 +1,21 @@
 import {
   AI_PROVIDER_CATALOG,
+  buildAnthropicMessagesUrl,
+  buildGeminiGenerateEndpoint,
   buildMedicalSystemInstruction,
+  buildModelsDiscoveryUrl,
+  buildOpenAIChatUrl,
   classifyFailoverError,
+  isGemini4TextModel,
   LANGUAGES,
   matchGlossaryTerms,
+  normalizeClaudeModel,
   normalizeGeminiModel,
+  resolveEffectiveApiFormat,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
   type AIProviderId,
+  type ApiFormat,
   type ApiKeyHealthStatus,
   type ApiKeyPoolOverview,
   type ApiKeyScope,
@@ -25,6 +33,7 @@ import {
   type MatchedGlossaryTerm,
   type ProviderConfigStatus,
   type ProviderPoolCount,
+  type ResolvedApiFormat,
   type SessionMode,
   type TranscriptSegment,
   type UserAccount,
@@ -55,6 +64,7 @@ interface StoredLocalApiKey {
   secret: string;
   model?: string;
   baseUrl?: string;
+  apiFormat?: ApiFormat;
   enabled: boolean;
   priority: number;
   status: ApiKeyHealthStatus;
@@ -240,6 +250,7 @@ async function ensureSeeded(): Promise<void> {
         secret: obfuscateLocalSecret(legacyKey),
         model: currentSettings.providers[id].model,
         baseUrl: currentSettings.providers[id].baseUrl,
+        apiFormat: 'auto',
         enabled: true,
         priority: 0,
         status: 'active',
@@ -307,6 +318,7 @@ function toManagedApiKey(k: StoredLocalApiKey, includeMasked: boolean): ManagedA
     maskedKey: includeMasked && raw ? maskKey(raw) : '',
     model: k.model,
     baseUrl: k.baseUrl,
+    apiFormat: k.apiFormat || 'auto',
     enabled: k.enabled,
     priority: k.priority,
     status: k.status,
@@ -369,12 +381,19 @@ function getSettingsDoc(): StandaloneSettingsDoc {
   }
   const prevGeminiModel = mergedProviders.gemini.model;
   const prevGeminiStt = mergedProviders.gemini.sttModel;
-  mergedProviders.gemini.model = normalizeGeminiModel(prevGeminiModel);
-  mergedProviders.gemini.sttModel = normalizeGeminiModel(prevGeminiStt);
+  const prevClaudeModel = mergedProviders.claude.model;
+  if (!mergedProviders.gemini.baseUrl?.trim()) {
+    mergedProviders.gemini.model = normalizeGeminiModel(prevGeminiModel);
+    mergedProviders.gemini.sttModel = normalizeGeminiModel(prevGeminiStt);
+  }
+  if (!mergedProviders.claude.baseUrl?.trim()) {
+    mergedProviders.claude.model = normalizeClaudeModel(prevClaudeModel);
+  }
   const nextDoc: StandaloneSettingsDoc = { ...defaults, ...stored, providers: mergedProviders };
   if (
     mergedProviders.gemini.model !== prevGeminiModel ||
-    mergedProviders.gemini.sttModel !== prevGeminiStt
+    mergedProviders.gemini.sttModel !== prevGeminiStt ||
+    mergedProviders.claude.model !== prevClaudeModel
   ) {
     writeJson('settings', nextDoc);
   }
@@ -445,6 +464,7 @@ export interface DirectProviderCreds {
   model: string;
   liveModel?: string;
   baseUrl?: string;
+  apiFormat?: ApiFormat;
   keyId?: string;
   keyScope?: ApiKeyScope;
   keyLabel?: string;
@@ -457,7 +477,7 @@ export interface DirectProviderCreds {
 export async function resolveStandaloneKeyCandidates(
   token: string,
   provider: AIProviderId,
-  overrides?: { model?: string; baseUrl?: string }
+  overrides?: { model?: string; baseUrl?: string; apiFormat?: ApiFormat }
 ): Promise<DirectProviderCreds[]> {
   await ensureSeeded();
   const user = await standaloneStore.getUserByToken(token);
@@ -480,13 +500,21 @@ export async function resolveStandaloneKeyCandidates(
   const toCreds = (k: StoredLocalApiKey): DirectProviderCreds | null => {
     const apiKey = deobfuscateLocalSecret(k.secret);
     if (!apiKey && provider !== 'custom') return null;
+    const effectiveBaseUrl = overrides?.baseUrl?.trim() || k.baseUrl || pDoc.baseUrl;
     const rawModel = overrides?.model?.trim() || k.model || pDoc.model;
+    const model =
+      !effectiveBaseUrl && provider === 'gemini'
+        ? normalizeGeminiModel(rawModel)
+        : !effectiveBaseUrl && provider === 'claude'
+          ? normalizeClaudeModel(rawModel)
+          : rawModel;
     return {
       provider,
       apiKey,
-      model: provider === 'gemini' ? normalizeGeminiModel(rawModel) : rawModel,
+      model,
       liveModel: pDoc.liveModel,
-      baseUrl: overrides?.baseUrl?.trim() || k.baseUrl || pDoc.baseUrl,
+      baseUrl: effectiveBaseUrl,
+      apiFormat: overrides?.apiFormat || k.apiFormat || 'auto',
       keyId: k.id,
       keyScope: k.scope,
       keyLabel: k.label,
@@ -513,6 +541,7 @@ export async function resolveStandaloneKeyCandidates(
         apiKey: '',
         model: overrides?.model?.trim() || pDoc.model,
         baseUrl: overrides?.baseUrl?.trim() || pDoc.baseUrl,
+        apiFormat: overrides?.apiFormat || 'auto',
         keyScope: 'admin',
         keyLabel: 'Máy chủ AI nội bộ (Custom)',
       },
@@ -520,6 +549,27 @@ export async function resolveStandaloneKeyCandidates(
   }
 
   return ordered;
+}
+
+/**
+ * Picks the preferred provider if it has configured keys, otherwise falls back automatically
+ * to any provider that has active keys (e.g., Cổng API bên thứ 3 or Claude).
+ */
+export async function resolveStandaloneEffectiveProvider(
+  token: string,
+  preferred: AIProviderId
+): Promise<{ provider: AIProviderId; switchedFrom?: AIProviderId }> {
+  await ensureSeeded();
+  const overview = await standaloneStore.listApiKeys(token);
+  if (overview.effectiveSourceByProvider[preferred] !== 'none') {
+    return { provider: preferred };
+  }
+  const fallbackOrder: AIProviderId[] = ['custom', 'gemini', 'claude', 'openai', 'grok'];
+  const found = fallbackOrder.find((p) => overview.effectiveSourceByProvider[p] !== 'none');
+  if (found && found !== preferred) {
+    return { provider: found, switchedFrom: preferred };
+  }
+  return { provider: preferred };
 }
 
 export async function executeStandaloneWithFailover<T>(params: {
@@ -554,6 +604,165 @@ export async function executeStandaloneWithFailover<T>(params: {
   throw lastError ?? new Error('Tất cả API Key đều không thể kết nối.');
 }
 
+function isRouteMismatchError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\(404\)|\(405\)|not found|invalid url|unknown path/i.test(msg);
+}
+
+function wrapDirectFetchError(err: unknown, url: string, customBaseUrl?: string): Error {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (
+    /failed to fetch|networkerror|load failed|cors/i.test(raw) &&
+    customBaseUrl?.trim()
+  ) {
+    return new Error(
+      `Không thể gọi trực tiếp tới ${customBaseUrl.trim()} từ trình duyệt (${raw}). Nguyên nhân thường do sai Base URL hoặc cổng API bên thứ 3 chặn CORS trên trình duyệt Web — hãy kiểm tra đúng đường dẫn https://... hoặc kết nối Máy chủ nội bộ (Windows/Node Server) để gọi API không bị giới hạn CORS.`
+    );
+  }
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+    return new Error(`Lỗi mạng khi gọi ${url}: ${raw}`);
+  }
+  return err instanceof Error ? err : new Error(raw);
+}
+
+function buildDirectGeminiGenerationConfig(
+  model: string,
+  extra?: Record<string, unknown>
+): Record<string, unknown> {
+  if (isGemini4TextModel(model)) {
+    return {
+      thinkingConfig: { thinkingLevel: 'low' },
+      ...(extra ?? {}),
+    };
+  }
+  return {
+    temperature: 0.15,
+    ...(extra ?? {}),
+  };
+}
+
+async function callDirectGeminiFormat(
+  creds: DirectProviderCreds,
+  systemInstruction: string,
+  userPrompt: string
+): Promise<string> {
+  const model = creds.baseUrl?.trim() ? creds.model : normalizeGeminiModel(creds.model);
+  const endpoint = buildGeminiGenerateEndpoint(model, creds.apiKey, creds.baseUrl);
+  let res: Response;
+  try {
+    res = await fetch(endpoint.url, {
+      method: 'POST',
+      headers: endpoint.headers,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: buildDirectGeminiGenerationConfig(model),
+      }),
+    });
+  } catch (err) {
+    throw wrapDirectFetchError(err, endpoint.url, creds.baseUrl);
+  }
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Gemini API lỗi (${res.status}): ${txt.slice(0, 240)}`);
+  }
+  const data = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  return (data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '').trim();
+}
+
+async function callDirectAnthropicFormat(
+  creds: DirectProviderCreds,
+  systemInstruction: string,
+  userPrompt: string
+): Promise<string> {
+  const url = buildAnthropicMessagesUrl(creds.baseUrl);
+  const model = creds.baseUrl?.trim() ? creds.model : normalizeClaudeModel(creds.model);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'x-api-key': creds.apiKey,
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+  };
+  if (creds.baseUrl?.trim() && creds.apiKey) {
+    headers.Authorization = `Bearer ${creds.apiKey}`;
+  }
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        max_tokens: 2048,
+        temperature: 0.15,
+        system: systemInstruction,
+        messages: [{ role: 'user', content: userPrompt }],
+      }),
+    });
+  } catch (err) {
+    throw wrapDirectFetchError(err, url, creds.baseUrl);
+  }
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Claude API lỗi (${res.status}): ${txt.slice(0, 240)}`);
+  }
+  const data = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
+  return (
+    data.content
+      ?.filter((c) => c.type === 'text')
+      .map((c) => c.text ?? '')
+      .join('')
+      .trim() ?? ''
+  );
+}
+
+async function callDirectOpenAIFormat(
+  creds: DirectProviderCreds,
+  systemInstruction: string,
+  userPrompt: string
+): Promise<string> {
+  const url = buildOpenAIChatUrl(creds.baseUrl, creds.provider);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (creds.apiKey) headers.Authorization = `Bearer ${creds.apiKey}`;
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: creds.model,
+        temperature: 0.15,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userPrompt },
+        ],
+      }),
+    });
+  } catch (err) {
+    throw wrapDirectFetchError(err, url, creds.baseUrl);
+  }
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`${creds.provider.toUpperCase()} API lỗi (${res.status}): ${txt.slice(0, 240)}`);
+  }
+  const data = (await res.json()) as {
+    choices?: Array<{
+      message?: { content?: string | Array<{ type?: string; text?: string }> };
+    }>;
+  };
+  const content = data.choices?.[0]?.message?.content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+      .join('')
+      .trim();
+  }
+  return (content ?? '').trim();
+}
+
 export async function callDirectBrowserAI(
   creds: DirectProviderCreds,
   systemInstruction: string,
@@ -563,95 +772,127 @@ export async function callDirectBrowserAI(
     throw new Error(`Chưa nhập API Key cho ${AI_PROVIDER_CATALOG[creds.provider].name}.`);
   }
 
-  if (creds.provider === 'gemini') {
-    const model = normalizeGeminiModel(creds.model);
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent?key=${encodeURIComponent(creds.apiKey)}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-        generationConfig: { temperature: 0.15 },
-      }),
-    });
-    if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`Gemini API lỗi (${res.status}): ${txt.slice(0, 220)}`);
-    }
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    return (data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '').trim();
-  }
-
-  if (creds.provider === 'claude') {
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': creds.apiKey,
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true',
-      },
-      body: JSON.stringify({
-        model: creds.model,
-        max_tokens: 2048,
-        temperature: 0.15,
-        system: systemInstruction,
-        messages: [{ role: 'user', content: userPrompt }],
-      }),
-    });
-    if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`Claude API lỗi (${res.status}): ${txt.slice(0, 220)}`);
-    }
-    const data = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
-    return (
-      data.content
-        ?.filter((c) => c.type === 'text')
-        .map((c) => c.text ?? '')
-        .join('')
-        .trim() ?? ''
-    );
-  }
-
-  // OpenAI / Grok / Custom OpenAI-compatible
-  const baseUrl =
-    creds.provider === 'openai'
-      ? 'https://api.openai.com/v1'
-      : creds.provider === 'grok'
-        ? 'https://api.x.ai/v1'
-        : (creds.baseUrl || 'http://localhost:11434/v1').replace(/\/+$/, '');
-
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (creds.apiKey) headers.Authorization = `Bearer ${creds.apiKey}`;
-
-  const res = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model: creds.model,
-      temperature: 0.15,
-      messages: [
-        { role: 'system', content: systemInstruction },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
+  const primaryFormat = resolveEffectiveApiFormat({
+    provider: creds.provider,
+    apiKey: creds.apiKey,
+    baseUrl: creds.baseUrl,
+    apiFormat: creds.apiFormat,
   });
-  if (!res.ok) {
-    const txt = await res.text();
-    throw new Error(`${creds.provider.toUpperCase()} API lỗi (${res.status}): ${txt.slice(0, 220)}`);
+
+  const runByFormat = (fmt: ResolvedApiFormat): Promise<string> => {
+    if (fmt === 'gemini') return callDirectGeminiFormat(creds, systemInstruction, userPrompt);
+    if (fmt === 'anthropic') return callDirectAnthropicFormat(creds, systemInstruction, userPrompt);
+    return callDirectOpenAIFormat(creds, systemInstruction, userPrompt);
+  };
+
+  try {
+    return await runByFormat(primaryFormat);
+  } catch (primaryErr) {
+    // On custom third-party gateways in 'auto' mode, retry alternate protocol on 404/405 route mismatch
+    const hasCustomBase = Boolean(creds.baseUrl?.trim());
+    const isAuto = !creds.apiFormat || creds.apiFormat === 'auto';
+    if (hasCustomBase && isAuto && isRouteMismatchError(primaryErr)) {
+      const modelLower = (creds.model || '').toLowerCase();
+      const fallbacks: ResolvedApiFormat[] =
+        primaryFormat === 'openai'
+          ? modelLower.includes('claude')
+            ? ['anthropic', 'gemini']
+            : modelLower.includes('gemini')
+              ? ['gemini', 'anthropic']
+              : ['anthropic', 'gemini']
+          : primaryFormat === 'anthropic'
+            ? ['openai', 'gemini']
+            : ['openai', 'anthropic'];
+
+      for (const altFmt of fallbacks) {
+        try {
+          return await runByFormat(altFmt);
+        } catch {
+          // try next format
+        }
+      }
+    }
+    throw primaryErr;
   }
-  const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-  return (data.choices?.[0]?.message?.content ?? '').trim();
+}
+
+export async function discoverStandaloneGatewayModels(params: {
+  baseUrl: string;
+  apiKey?: string;
+  apiFormat?: ApiFormat;
+}): Promise<{ ok: boolean; models: string[]; endpoint: string; error?: string }> {
+  const cleanBase = params.baseUrl.trim();
+  if (!cleanBase) {
+    return { ok: false, models: [], endpoint: '', error: 'Vui lòng nhập Base URL cổng API trước.' };
+  }
+
+  const formatHint: ResolvedApiFormat =
+    params.apiFormat === 'gemini' ||
+    cleanBase.toLowerCase().includes('generativelanguage.googleapis.com')
+      ? 'gemini'
+      : params.apiFormat === 'anthropic' || cleanBase.toLowerCase().includes('api.anthropic.com')
+        ? 'anthropic'
+        : 'openai';
+
+  const endpoint = buildModelsDiscoveryUrl(cleanBase, formatHint);
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  let fetchUrl = endpoint;
+
+  if (params.apiKey?.trim()) {
+    const key = params.apiKey.trim();
+    if (formatHint === 'gemini' && cleanBase.includes('generativelanguage.googleapis.com')) {
+      const sep = fetchUrl.includes('?') ? '&' : '?';
+      fetchUrl = `${fetchUrl}${sep}key=${encodeURIComponent(key)}`;
+    } else {
+      headers.Authorization = `Bearer ${key}`;
+      headers['x-api-key'] = key;
+      if (formatHint === 'anthropic') {
+        headers['anthropic-version'] = '2023-06-01';
+        headers['anthropic-dangerous-direct-browser-access'] = 'true';
+      }
+    }
+  }
+
+  try {
+    const res = await fetch(fetchUrl, { method: 'GET', headers });
+    if (!res.ok) {
+      const body = await res.text();
+      return {
+        ok: false,
+        models: [],
+        endpoint,
+        error: `Cổng API trả về lỗi (${res.status}): ${body.slice(0, 220)}`,
+      };
+    }
+
+    const payload = (await res.json()) as {
+      data?: Array<{ id?: string; name?: string }>;
+      models?: Array<{ id?: string; name?: string }>;
+    };
+    const rawList = Array.isArray(payload.data)
+      ? payload.data
+      : Array.isArray(payload.models)
+        ? payload.models
+        : [];
+    const models = Array.from(
+      new Set(
+        rawList
+          .map((item) => (item.id || item.name || '').replace(/^models\//, '').trim())
+          .filter(Boolean)
+      )
+    ).sort();
+
+    return { ok: true, models, endpoint };
+  } catch (err) {
+    const wrapped = wrapDirectFetchError(err, endpoint, cleanBase);
+    return { ok: false, models: [], endpoint, error: wrapped.message };
+  }
 }
 
 export async function callDirectGeminiAudioTranslate(params: {
   apiKey: string;
   model: string;
+  baseUrl?: string;
   pcmBase64Chunks: string[];
   sampleRate: number;
   sourceLang: LanguageCode;
@@ -679,31 +920,33 @@ export async function callDirectGeminiAudioTranslate(params: {
     'Nếu không có giọng nói rõ ràng, trả về {"sourceText": "", "translatedText": ""}.',
   ].join('\n');
 
-  const model = normalizeGeminiModel(params.model);
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+  const model = params.baseUrl?.trim() ? params.model : normalizeGeminiModel(params.model);
+  const endpoint = buildGeminiGenerateEndpoint(model, params.apiKey, params.baseUrl);
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemInstruction }] },
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: prompt },
-            { inlineData: { mimeType: 'audio/wav', data: wavBase64 } },
-          ],
-        },
-      ],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-      },
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(endpoint.url, {
+      method: 'POST',
+      headers: endpoint.headers,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: 'audio/wav', data: wavBase64 } },
+            ],
+          },
+        ],
+        generationConfig: buildDirectGeminiGenerationConfig(model, {
+          responseMimeType: 'application/json',
+        }),
+      }),
+    });
+  } catch (err) {
+    throw wrapDirectFetchError(err, endpoint.url, params.baseUrl);
+  }
 
   if (!res.ok) {
     const txt = await res.text();
@@ -1278,11 +1521,16 @@ export const standaloneStore = {
             });
           }
         }
+        if (typeof upd.baseUrl === 'string') doc.providers[id].baseUrl = upd.baseUrl.trim();
+        const hasCustomBase = Boolean(doc.providers[id].baseUrl?.trim());
         if (upd.model?.trim()) {
           doc.providers[id].model =
-            id === 'gemini' ? normalizeGeminiModel(upd.model) : upd.model.trim();
+            !hasCustomBase && id === 'gemini'
+              ? normalizeGeminiModel(upd.model)
+              : !hasCustomBase && id === 'claude'
+                ? normalizeClaudeModel(upd.model)
+                : upd.model.trim();
         }
-        if (typeof upd.baseUrl === 'string') doc.providers[id].baseUrl = upd.baseUrl.trim();
       }
     }
     writeJson('settings', doc);
@@ -1336,6 +1584,7 @@ export const standaloneStore = {
       apiKey: string;
       model?: string;
       baseUrl?: string;
+      apiFormat?: ApiFormat;
     }
   ): Promise<ManagedApiKey> {
     await ensureSeeded();
@@ -1362,6 +1611,8 @@ export const standaloneStore = {
       scope === 'admin'
         ? `${AI_PROVIDER_CATALOG[payload.provider].name} Quản trị #${nextNum}`
         : `${AI_PROVIDER_CATALOG[payload.provider].name} Cá nhân #${nextNum}`;
+    const cleanBaseUrl = payload.baseUrl?.trim() || undefined;
+    const apiFormat: ApiFormat = payload.apiFormat || 'auto';
 
     const created: StoredLocalApiKey = {
       id: uid(),
@@ -1371,11 +1622,14 @@ export const standaloneStore = {
       label: payload.label?.trim() || defaultLabel,
       secret: cleanKey ? obfuscateLocalSecret(cleanKey) : '',
       model: payload.model?.trim()
-        ? payload.provider === 'gemini'
+        ? !cleanBaseUrl && payload.provider === 'gemini'
           ? normalizeGeminiModel(payload.model)
-          : payload.model.trim()
+          : !cleanBaseUrl && payload.provider === 'claude'
+            ? normalizeClaudeModel(payload.model)
+            : payload.model.trim()
         : undefined,
-      baseUrl: payload.baseUrl?.trim() || undefined,
+      baseUrl: cleanBaseUrl,
+      apiFormat,
       enabled: true,
       priority: nextPriority,
       status: 'active',
@@ -1387,6 +1641,52 @@ export const standaloneStore = {
     return toManagedApiKey(created, true);
   },
 
+  async discoverModels(
+    token: string,
+    payload: {
+      baseUrl?: string;
+      apiKey?: string;
+      apiFormat?: ApiFormat;
+      keyId?: string;
+      provider?: AIProviderId;
+    }
+  ): Promise<{ ok: boolean; models: string[]; endpoint: string; error?: string }> {
+    await ensureSeeded();
+    const user = await this.requireAuth(token);
+    let baseUrl = payload.baseUrl?.trim() || '';
+    let apiKey = payload.apiKey?.trim() || '';
+    let apiFormat: ApiFormat | undefined = payload.apiFormat;
+
+    if (payload.keyId) {
+      const keys = readLocalApiKeysWithCooldownReset();
+      const found = keys.find((k) => k.id === payload.keyId);
+      if (found) {
+        if (found.scope === 'admin' && user.role !== 'admin') {
+          throw new Error('Chỉ Quản trị viên mới có quyền thao tác trên API Quản trị mặc định.');
+        }
+        if (found.scope === 'user' && found.ownerUserId !== user.id) {
+          throw new Error('Bạn không có quyền thao tác trên API Key của người dùng khác.');
+        }
+        baseUrl = baseUrl || found.baseUrl || '';
+        apiKey = apiKey || deobfuscateLocalSecret(found.secret);
+        apiFormat = apiFormat || found.apiFormat;
+      }
+    }
+
+    if (!baseUrl) {
+      const defaults: Record<AIProviderId, string> = {
+        gemini: 'https://generativelanguage.googleapis.com/v1beta',
+        claude: 'https://api.anthropic.com/v1',
+        openai: 'https://api.openai.com/v1',
+        grok: 'https://api.x.ai/v1',
+        custom: '',
+      };
+      baseUrl = payload.provider ? defaults[payload.provider] : '';
+    }
+
+    return discoverStandaloneGatewayModels({ baseUrl, apiKey, apiFormat });
+  },
+
   async updateApiKey(
     token: string,
     id: string,
@@ -1395,6 +1695,7 @@ export const standaloneStore = {
       enabled?: boolean;
       model?: string | null;
       baseUrl?: string | null;
+      apiFormat?: ApiFormat;
       priority?: number;
       resetStatus?: boolean;
     }
@@ -1414,16 +1715,21 @@ export const standaloneStore = {
     if (patch.label?.trim()) cur.label = patch.label.trim();
     if (typeof patch.enabled === 'boolean') cur.enabled = patch.enabled;
     if (typeof patch.priority === 'number') cur.priority = patch.priority;
+    if (patch.baseUrl !== undefined) {
+      cur.baseUrl = patch.baseUrl?.trim() || undefined;
+    }
+    if (patch.apiFormat !== undefined) {
+      cur.apiFormat = patch.apiFormat;
+    }
     if (patch.model !== undefined) {
       const clean = (patch.model ?? '').trim();
       cur.model = clean
-        ? cur.provider === 'gemini'
+        ? !cur.baseUrl && cur.provider === 'gemini'
           ? normalizeGeminiModel(clean)
-          : clean
+          : !cur.baseUrl && cur.provider === 'claude'
+            ? normalizeClaudeModel(clean)
+            : clean
         : undefined;
-    }
-    if (patch.baseUrl !== undefined) {
-      cur.baseUrl = patch.baseUrl?.trim() || undefined;
     }
     if (patch.resetStatus) {
       cur.status = 'active';
@@ -1472,10 +1778,14 @@ export const standaloneStore = {
 
     const doc = getSettingsDoc();
     const pDoc = doc.providers[found.provider];
+    const effectiveBaseUrl = found.baseUrl || pDoc.baseUrl;
+    const rawModel = found.model || pDoc.model;
     const model =
-      found.provider === 'gemini'
-        ? normalizeGeminiModel(found.model || pDoc.model)
-        : (found.model || pDoc.model);
+      !effectiveBaseUrl && found.provider === 'gemini'
+        ? normalizeGeminiModel(rawModel)
+        : !effectiveBaseUrl && found.provider === 'claude'
+          ? normalizeClaudeModel(rawModel)
+          : rawModel;
     const started = Date.now();
     try {
       const reply = await callDirectBrowserAI(
@@ -1483,7 +1793,8 @@ export const standaloneStore = {
           provider: found.provider,
           apiKey: deobfuscateLocalSecret(found.secret),
           model,
-          baseUrl: found.baseUrl || pDoc.baseUrl,
+          baseUrl: effectiveBaseUrl,
+          apiFormat: found.apiFormat || 'auto',
         },
         'You are a concise medical translator. Reply in Vietnamese only.',
         'Translate strictly to Vietnamese: Tetralogy of Fallot'
@@ -1514,6 +1825,7 @@ export const standaloneStore = {
       apiKey?: string;
       model?: string;
       baseUrl?: string;
+      apiFormat?: ApiFormat;
     }
   ): Promise<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }> {
     await ensureSeeded();
@@ -1524,16 +1836,21 @@ export const standaloneStore = {
       const pDoc = doc.providers[payload.provider];
 
       if (payload.apiKey?.trim()) {
+        const effectiveBaseUrl = payload.baseUrl?.trim() || pDoc.baseUrl;
+        const rawModel = payload.model?.trim() || pDoc.model;
         const model =
-          payload.provider === 'gemini'
-            ? normalizeGeminiModel(payload.model || pDoc.model)
-            : (payload.model || pDoc.model);
+          !effectiveBaseUrl && payload.provider === 'gemini'
+            ? normalizeGeminiModel(rawModel)
+            : !effectiveBaseUrl && payload.provider === 'claude'
+              ? normalizeClaudeModel(rawModel)
+              : rawModel;
         const reply = await callDirectBrowserAI(
           {
             provider: payload.provider,
             apiKey: payload.apiKey.trim(),
             model,
-            baseUrl: payload.baseUrl || pDoc.baseUrl,
+            baseUrl: effectiveBaseUrl,
+            apiFormat: payload.apiFormat || 'auto',
           },
           'You are a concise medical translator. Reply in Vietnamese only.',
           'Translate strictly to Vietnamese: Tetralogy of Fallot'
@@ -1549,6 +1866,7 @@ export const standaloneStore = {
       const candidates = await resolveStandaloneKeyCandidates(token, payload.provider, {
         model: payload.model,
         baseUrl: payload.baseUrl,
+        apiFormat: payload.apiFormat,
       });
       if (candidates.length === 0) {
         return {
@@ -1977,7 +2295,9 @@ export const standaloneStore = {
     await this.requireAuth(token);
     const { session, segments } = this.getSession(id);
     const settings = await this.getSettings(token);
-    const chosen = provider || settings.summaryProvider || 'gemini';
+    const preferred = provider || settings.summaryProvider || 'gemini';
+    const resolved = await resolveStandaloneEffectiveProvider(token, preferred);
+    const chosen = resolved.provider;
     const candidates = await resolveStandaloneKeyCandidates(token, chosen);
     if (candidates.length === 0) {
       throw new Error(

@@ -33,6 +33,7 @@ import {
   FOREIGN_LANGUAGES,
   LANGUAGES,
   matchGlossaryTerms,
+  resolveEffectiveApiFormat,
   type AppSettings,
   type AudioSourceMode,
   type ForeignLanguageCode,
@@ -75,6 +76,7 @@ import {
   markStandaloneKeyFailure,
   markStandaloneKeySuccess,
   openBrowserGeminiLiveSocket,
+  resolveStandaloneEffectiveProvider,
   resolveStandaloneKeyCandidates,
   standaloneStore,
 } from './lib/standaloneRuntime';
@@ -409,12 +411,13 @@ const InterpreterWorkspace: React.FC = () => {
     if (runtimeMode === 'standalone') {
       const token = getAuthToken();
       const terms = await standaloneStore.listTerms({ enabledOnly: true });
-      const activeProvider =
+      const preferredProvider =
         settings?.engineMode === 'expert_pipeline'
           ? settings.translationProvider
           : settings?.liveProvider ?? 'gemini';
 
-      const geminiCandidates = await resolveStandaloneKeyCandidates(token, 'gemini');
+      const resolved = await resolveStandaloneEffectiveProvider(token, preferredProvider);
+      const activeProvider = resolved.provider;
       const activeCandidates = await resolveStandaloneKeyCandidates(token, activeProvider);
       if (activeCandidates.length === 0) {
         setNotice({
@@ -423,6 +426,25 @@ const InterpreterWorkspace: React.FC = () => {
         });
         return;
       }
+
+      const officialGeminiCandidates =
+        activeProvider === 'gemini'
+          ? activeCandidates.filter((c) => c.apiKey && !c.baseUrl?.trim())
+          : [];
+
+      const nativeGeminiAudioCandidates =
+        activeProvider === 'gemini'
+          ? activeCandidates.filter(
+              (c) =>
+                c.apiKey &&
+                resolveEffectiveApiFormat({
+                  provider: 'gemini',
+                  apiKey: c.apiKey,
+                  baseUrl: c.baseUrl,
+                  apiFormat: c.apiFormat,
+                }) === 'gemini'
+            )
+          : [];
 
       const localSess = standaloneStore.createLocalSession({
         title: `Hội thảo Y khoa ${new Date().toLocaleDateString('vi-VN')} ${new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
@@ -440,15 +462,24 @@ const InterpreterWorkspace: React.FC = () => {
       setIsLive(true);
       setElapsedSec(0);
 
+      if (resolved.switchedFrom) {
+        setNotice({
+          level: 'info',
+          text: `Đã tự động dùng API Key ${AI_PROVIDER_CATALOG[activeProvider].name} (${activeCandidates[0]?.model || ''}) thay cho ${AI_PROVIDER_CATALOG[resolved.switchedFrom].name} chưa có Key.`,
+        });
+      }
+
       if (!shouldCaptureAudio) return;
 
       let directLiveConnected = false;
       const triedLiveKeyIds = new Set<string>();
 
       const connectBrowserGeminiLive = async () => {
-        const candidates = await resolveStandaloneKeyCandidates(token, 'gemini');
+        const candidates = (await resolveStandaloneKeyCandidates(token, 'gemini')).filter(
+          (c) => c.apiKey && !c.baseUrl?.trim()
+        );
         const nextCandidate = candidates.find(
-          (c) => c.apiKey && (!c.keyId || !triedLiveKeyIds.has(c.keyId))
+          (c) => !c.keyId || !triedLiveKeyIds.has(c.keyId)
         );
         if (!nextCandidate) {
           setNotice({
@@ -496,10 +527,10 @@ const InterpreterWorkspace: React.FC = () => {
             directLiveRef.current = null;
             const kind = classifyFailoverError(reason);
             if (kind) markStandaloneKeyFailure(nextCandidate.keyId, reason, kind);
-            // Try rotating to next available Gemini key automatically if more exist
+            // Try rotating to next available official Gemini key automatically if more exist
             void resolveStandaloneKeyCandidates(token, 'gemini').then((remaining) => {
               const hasAnother = remaining.some(
-                (c) => c.apiKey && (!c.keyId || !triedLiveKeyIds.has(c.keyId))
+                (c) => c.apiKey && !c.baseUrl?.trim() && (!c.keyId || !triedLiveKeyIds.has(c.keyId))
               );
               if (hasAnother) {
                 setNotice({
@@ -510,7 +541,7 @@ const InterpreterWorkspace: React.FC = () => {
               } else {
                 setNotice({
                   level: 'warning',
-                  text: `${reason}. Đang tự chuyển sang chế độ phân đoạn Gemini 3.5 Flash-Lite Audio trực tiếp.`,
+                  text: `${reason}. Đang tự chuyển sang chế độ phân đoạn Gemini Audio trực tiếp.`,
                 });
               }
             });
@@ -518,23 +549,30 @@ const InterpreterWorkspace: React.FC = () => {
         });
       };
 
-      // Try direct browser WebSocket to Gemini 4 Live Translate when Gemini key is available in Live mode
+      // Only open Google's official Live WebSocket when using an official Gemini key (no custom Base URL)
       if (
         (settings?.engineMode ?? 'live_direct') === 'live_direct' &&
-        (settings?.liveProvider ?? 'gemini') === 'gemini' &&
-        geminiCandidates.length > 0
+        activeProvider === 'gemini' &&
+        officialGeminiCandidates.length > 0
       ) {
         void connectBrowserGeminiLive();
       }
 
-      // Only use Browser SpeechRecognition if explicitly selected in Expert Pipeline
+      // Use Browser SpeechRecognition when explicitly selected OR when using REST-only / third-party gateway keys (KingOfAPI / Claude / GPT / Grok / Custom)
+      const needsRestSpeechToText = nativeGeminiAudioCandidates.length === 0;
       const useBrowserSpeech =
         audioSourceMode === 'microphone' &&
         isBrowserSpeechSupported() &&
-        settings?.engineMode === 'expert_pipeline' &&
-        settings.sttProvider === 'browser';
+        (needsRestSpeechToText ||
+          (settings?.engineMode === 'expert_pipeline' && settings.sttProvider === 'browser'));
 
       if (useBrowserSpeech) {
+        if (needsRestSpeechToText && !resolved.switchedFrom) {
+          setNotice({
+            level: 'info',
+            text: `Đang phiên dịch qua ${AI_PROVIDER_CATALOG[activeProvider].name} (${activeCandidates[0]?.model || ''}) — hãy nói vào Micro hoặc gửi văn bản bên dưới.`,
+          });
+        }
         browserSttRef.current = startBrowserSpeechRecognition({
           lang: src,
           onInterim: (text) => setPartialText({ sourceText: text, translatedText: '' }),
@@ -575,31 +613,47 @@ const InterpreterWorkspace: React.FC = () => {
           },
           onError: (err) => setNotice({ level: 'warning', text: err }),
         });
+      } else if (needsRestSpeechToText) {
+        setNotice({
+          level: 'warning',
+          text: `Cổng ${AI_PROVIDER_CATALOG[activeProvider].name} dùng chế độ REST văn bản — hãy chọn nguồn "Micro" trên Chrome/Edge để nhận diện giọng nói tự động, hoặc nhập/dán câu phát biểu bên dưới.`,
+        });
       }
 
-      // Rolling ~2.8s Gemini Multimodal Audio chunk flush with automatic multi-key pool failover
-      if (geminiCandidates.length > 0 && !useBrowserSpeech) {
+      // Rolling ~2.8s Gemini Multimodal Audio chunk flush when native Gemini format keys are present
+      if (nativeGeminiAudioCandidates.length > 0 && !useBrowserSpeech) {
         let busy = false;
         standaloneFlushTimerRef.current = window.setInterval(() => {
           if (directLiveConnected || busy || standalonePcmChunksRef.current.length < 10) return;
           busy = true;
           const chunks = standalonePcmChunksRef.current.splice(0);
           void resolveStandaloneKeyCandidates(token, 'gemini')
-            .then((poolCandidates) =>
-              executeStandaloneWithFailover({
-                candidates: poolCandidates,
+            .then((poolCandidates) => {
+              const audioCandidates = poolCandidates.filter(
+                (c) =>
+                  c.apiKey &&
+                  resolveEffectiveApiFormat({
+                    provider: 'gemini',
+                    apiKey: c.apiKey,
+                    baseUrl: c.baseUrl,
+                    apiFormat: c.apiFormat,
+                  }) === 'gemini'
+              );
+              return executeStandaloneWithFailover({
+                candidates: audioCandidates,
                 run: (creds) =>
                   callDirectGeminiAudioTranslate({
                     apiKey: creds.apiKey,
                     model: creds.model || 'gemini-3.5-flash-lite',
+                    baseUrl: creds.baseUrl,
                     pcmBase64Chunks: chunks,
                     sampleRate: 16000,
                     sourceLang: src,
                     targetLang: dst,
                     terms,
                   }),
-              })
-            )
+              });
+            })
             .then((execRes) => {
               if (execRes.failoverCount > 0) {
                 setNotice({
@@ -640,7 +694,7 @@ const InterpreterWorkspace: React.FC = () => {
           onPcmChunk: (pcm16Base64) => {
             if (directLiveRef.current && directLiveConnected) {
               directLiveRef.current.sendPcm16(pcm16Base64);
-            } else if (!useBrowserSpeech) {
+            } else if (!useBrowserSpeech && nativeGeminiAudioCandidates.length > 0) {
               standalonePcmChunksRef.current.push(pcm16Base64);
             }
           },
@@ -832,11 +886,15 @@ const InterpreterWorkspace: React.FC = () => {
     }
 
     if (runtimeMode === 'standalone') {
+      const token = getAuthToken();
       const terms = await standaloneStore.listTerms({ enabledOnly: true });
-      const activeProvider =
+      const preferredProvider =
         settings?.engineMode === 'expert_pipeline'
           ? settings.translationProvider
           : settings?.liveProvider ?? 'gemini';
+      const resolved = await resolveStandaloneEffectiveProvider(token, preferredProvider);
+      const activeProvider = resolved.provider;
+
       let sid = standaloneSessionIdRef.current;
       if (!sid) {
         const created = standaloneStore.createLocalSession({
@@ -855,7 +913,7 @@ const InterpreterWorkspace: React.FC = () => {
 
       try {
         const res = await standaloneStore.translateLocalText({
-          token: getAuthToken(),
+          token,
           text: clean,
           sourceLang: src,
           targetLang: dst,

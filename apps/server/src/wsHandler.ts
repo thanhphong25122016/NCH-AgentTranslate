@@ -78,6 +78,7 @@ export function attachWebSocketHandler(
       model: c.model,
       sttModel: c.sttModel,
       baseUrl: c.baseUrl,
+      apiFormat: c.apiFormat,
       keyId: c.id || undefined,
       keyScope: c.scope,
       keyLabel: c.label,
@@ -250,11 +251,27 @@ export function attachWebSocketHandler(
       return { connected: false };
     }
 
+    // If translationProvider was auto-switched to a REST-only provider (custom/claude/grok), skip Live WS
+    if (active.translationProvider !== active.liveProvider) {
+      return {
+        connected: false,
+        fallbackReason: `Đang tự động dùng API Key ${active.translationProvider.toUpperCase()} đã cấu hình (chế độ dịch thông minh qua cổng API).`,
+      };
+    }
+
     const provider = active.liveProvider;
     const allCandidates = db.getDecryptedKeyCandidates(provider, active.user);
-    const candidate = allCandidates.find((c) => !active!.liveAttemptedKeyIds.has(c.id));
+    const officialCandidates = allCandidates.filter((c) => !c.baseUrl?.trim());
+    const candidate = officialCandidates.find((c) => !active!.liveAttemptedKeyIds.has(c.id));
 
     if (!candidate) {
+      if (allCandidates.length > 0) {
+        return {
+          connected: false,
+          fallbackReason:
+            'API Key đang dùng cổng bên thứ 3 (Base URL tùy chỉnh) — tự động dùng chế độ nhận diện giọng nói + dịch qua REST API.',
+        };
+      }
       return {
         connected: false,
         fallbackReason: `Chưa có API Key khả dụng cho ${provider.toUpperCase()} — hãy kiểm tra mục Cấu hình AI.`,
@@ -313,10 +330,10 @@ export function attachWebSocketHandler(
           db.markApiKeyFailure(candidate.id, reason, failKind);
         }
 
-        // Automatically rotate to the next available key in the pool if quota/auth error occurred!
+        // Automatically rotate to the next available official key in the pool if quota/auth error occurred!
         const nextCandidates = db
           .getDecryptedKeyCandidates(provider, active.user)
-          .filter((c) => !active!.liveAttemptedKeyIds.has(c.id));
+          .filter((c) => !c.baseUrl?.trim() && !active!.liveAttemptedKeyIds.has(c.id));
 
         if (nextCandidates.length > 0 && (failKind || reason.includes('trước khi sẵn sàng'))) {
           send({
@@ -430,10 +447,22 @@ export function attachWebSocketHandler(
         const engineMode = msg.engineMode || settings.engineMode;
         const liveProvider = msg.liveProvider || settings.liveProvider;
         const sttProvider = msg.sttProvider || settings.sttProvider;
-        const translationProvider: AIProviderId =
+        let translationProvider: AIProviderId =
           engineMode === 'live_direct'
             ? liveProvider
             : msg.translationProvider || settings.translationProvider;
+
+        // If the selected provider has 0 configured keys, auto-fallback to any configured provider (e.g. custom / claude)
+        const poolOverview = db.listApiKeysForUser(user);
+        if (poolOverview.effectiveSourceByProvider[translationProvider] === 'none') {
+          const fallbackOrder: AIProviderId[] = ['custom', 'gemini', 'claude', 'openai', 'grok'];
+          const foundConfigured = fallbackOrder.find(
+            (p) => poolOverview.effectiveSourceByProvider[p] !== 'none'
+          );
+          if (foundConfigured) {
+            translationProvider = foundConfigured;
+          }
+        }
 
         const glossaryTerms = db.listTerms(
           msg.activeCategoryIds.length > 0

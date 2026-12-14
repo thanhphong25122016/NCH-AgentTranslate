@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
   AI_PROVIDER_CATALOG,
+  normalizeClaudeModel,
   normalizeGeminiModel,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
   type AIProviderId,
+  type ApiFormat,
   type ApiKeyHealthStatus,
   type ApiKeyPoolOverview,
   type ApiKeyScope,
@@ -49,6 +51,7 @@ export interface DecryptedKeyCandidate {
   liveModel?: string;
   sttModel?: string;
   baseUrl?: string;
+  apiFormat?: ApiFormat;
   status: ApiKeyHealthStatus;
   inCooldown: boolean;
 }
@@ -62,6 +65,7 @@ interface DbApiKeyRow {
   encrypted_key: string;
   model: string | null;
   base_url: string | null;
+  api_format: string | null;
   enabled: number;
   priority: number;
   status: string;
@@ -299,6 +303,7 @@ export class TranslateDatabase {
         encrypted_key TEXT NOT NULL,
         model TEXT,
         base_url TEXT,
+        api_format TEXT NOT NULL DEFAULT 'auto',
         enabled INTEGER NOT NULL DEFAULT 1,
         priority INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'active',
@@ -314,9 +319,10 @@ export class TranslateDatabase {
         ON api_keys(scope, owner_user_id, provider, enabled, priority);
     `);
 
-    // Safe forward migration for existing databases created prior to RBAC update
+    // Safe forward migration for existing databases
     this.ensureColumn('glossary_terms', 'contributed_by_id', 'TEXT');
     this.ensureColumn('glossary_terms', 'contributed_by_name', 'TEXT');
+    this.ensureColumn('api_keys', 'api_format', "TEXT NOT NULL DEFAULT 'auto'");
   }
 
   private seedDefaults(): void {
@@ -668,8 +674,15 @@ export class TranslateDatabase {
           ...(parsed.providers?.[id] ?? {}),
         };
       }
-      mergedProviders.gemini.model = normalizeGeminiModel(mergedProviders.gemini.model);
-      mergedProviders.gemini.sttModel = normalizeGeminiModel(mergedProviders.gemini.sttModel);
+      mergedProviders.gemini.model = mergedProviders.gemini.baseUrl?.trim()
+        ? mergedProviders.gemini.model
+        : normalizeGeminiModel(mergedProviders.gemini.model);
+      mergedProviders.gemini.sttModel = mergedProviders.gemini.baseUrl?.trim()
+        ? mergedProviders.gemini.sttModel
+        : normalizeGeminiModel(mergedProviders.gemini.sttModel);
+      mergedProviders.claude.model = mergedProviders.claude.baseUrl?.trim()
+        ? mergedProviders.claude.model
+        : normalizeClaudeModel(mergedProviders.claude.model);
       return {
         ...defaults,
         ...parsed,
@@ -718,6 +731,14 @@ export class TranslateDatabase {
         ? 'active'
         : (r.status as ApiKeyHealthStatus);
 
+    const apiFormat: ApiFormat =
+      r.api_format === 'openai' ||
+      r.api_format === 'anthropic' ||
+      r.api_format === 'gemini' ||
+      r.api_format === 'auto'
+        ? r.api_format
+        : 'auto';
+
     return {
       id: r.id,
       scope: r.scope as ApiKeyScope,
@@ -727,6 +748,7 @@ export class TranslateDatabase {
       maskedKey,
       model: r.model ?? undefined,
       baseUrl: r.base_url ?? undefined,
+      apiFormat,
       enabled: Boolean(r.enabled),
       priority: r.priority,
       status: effectiveStatus,
@@ -802,6 +824,7 @@ export class TranslateDatabase {
     apiKey: string;
     model?: string;
     baseUrl?: string;
+    apiFormat?: ApiFormat;
   }): ManagedApiKey {
     if (!AI_PROVIDER_CATALOG[input.provider]) {
       throw new Error('Nhà cung cấp AI không hợp lệ.');
@@ -837,21 +860,29 @@ export class TranslateDatabase {
         : `${AI_PROVIDER_CATALOG[input.provider].name} Cá nhân #${nextNum}`;
     const label = input.label?.trim() || defaultLabel;
     const encryptedKey = cleanKey ? encryptSecret(cleanKey, this.masterKey) : '';
-    const model =
-      input.model?.trim()
-        ? input.provider === 'gemini'
-          ? normalizeGeminiModel(input.model)
-          : input.model.trim()
-        : null;
     const baseUrl = input.baseUrl?.trim() || null;
+    const apiFormat: ApiFormat =
+      input.apiFormat === 'openai' ||
+      input.apiFormat === 'anthropic' ||
+      input.apiFormat === 'gemini' ||
+      input.apiFormat === 'auto'
+        ? input.apiFormat
+        : 'auto';
+    const model = input.model?.trim()
+      ? !baseUrl && input.provider === 'gemini'
+        ? normalizeGeminiModel(input.model)
+        : !baseUrl && input.provider === 'claude'
+          ? normalizeClaudeModel(input.model)
+          : input.model.trim()
+      : null;
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
 
     this.db
       .prepare(
         `INSERT INTO api_keys
-         (id, scope, owner_user_id, provider, label, encrypted_key, model, base_url, enabled, priority, status, usage_count, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'active', 0, ?)`
+         (id, scope, owner_user_id, provider, label, encrypted_key, model, base_url, api_format, enabled, priority, status, usage_count, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'active', 0, ?)`
       )
       .run(
         id,
@@ -862,6 +893,7 @@ export class TranslateDatabase {
         encryptedKey,
         model,
         baseUrl,
+        apiFormat,
         nextPriority,
         now
       );
@@ -892,6 +924,7 @@ export class TranslateDatabase {
       enabled?: boolean;
       model?: string | null;
       baseUrl?: string | null;
+      apiFormat?: ApiFormat;
       priority?: number;
       resetStatus?: boolean;
     }
@@ -906,35 +939,45 @@ export class TranslateDatabase {
     const nextEnabled =
       typeof patch.enabled === 'boolean' ? (patch.enabled ? 1 : 0) : existing.enabled;
     const nextPriority = typeof patch.priority === 'number' ? patch.priority : existing.priority;
+    const nextBaseUrl =
+      patch.baseUrl !== undefined ? (patch.baseUrl?.trim() || null) : existing.base_url;
+    const nextApiFormat: ApiFormat =
+      patch.apiFormat === 'openai' ||
+      patch.apiFormat === 'anthropic' ||
+      patch.apiFormat === 'gemini' ||
+      patch.apiFormat === 'auto'
+        ? patch.apiFormat
+        : ((existing.api_format as ApiFormat) || 'auto');
+
     let nextModel = existing.model;
     if (patch.model !== undefined) {
       const clean = (patch.model ?? '').trim();
       nextModel = clean
-        ? existing.provider === 'gemini'
+        ? !nextBaseUrl && existing.provider === 'gemini'
           ? normalizeGeminiModel(clean)
-          : clean
+          : !nextBaseUrl && existing.provider === 'claude'
+            ? normalizeClaudeModel(clean)
+            : clean
         : null;
     }
-    const nextBaseUrl =
-      patch.baseUrl !== undefined ? (patch.baseUrl?.trim() || null) : existing.base_url;
 
     if (patch.resetStatus) {
       this.db
         .prepare(
           `UPDATE api_keys
-           SET label = ?, enabled = ?, priority = ?, model = ?, base_url = ?,
+           SET label = ?, enabled = ?, priority = ?, model = ?, base_url = ?, api_format = ?,
                status = 'active', cooldown_until = NULL, last_error = NULL
            WHERE id = ?`
         )
-        .run(nextLabel, nextEnabled, nextPriority, nextModel, nextBaseUrl, id);
+        .run(nextLabel, nextEnabled, nextPriority, nextModel, nextBaseUrl, nextApiFormat, id);
     } else {
       this.db
         .prepare(
           `UPDATE api_keys
-           SET label = ?, enabled = ?, priority = ?, model = ?, base_url = ?
+           SET label = ?, enabled = ?, priority = ?, model = ?, base_url = ?, api_format = ?
            WHERE id = ?`
         )
-        .run(nextLabel, nextEnabled, nextPriority, nextModel, nextBaseUrl, id);
+        .run(nextLabel, nextEnabled, nextPriority, nextModel, nextBaseUrl, nextApiFormat, id);
     }
 
     const updated = this.db
@@ -972,10 +1015,14 @@ export class TranslateDatabase {
         apiKey = '';
       }
     }
+    const effectiveBaseUrl = row.base_url || pDoc.baseUrl;
+    const rawModel = row.model || pDoc.model;
     const model =
-      provider === 'gemini'
-        ? normalizeGeminiModel(row.model || pDoc.model)
-        : (row.model || pDoc.model);
+      !effectiveBaseUrl && provider === 'gemini'
+        ? normalizeGeminiModel(rawModel)
+        : !effectiveBaseUrl && provider === 'claude'
+          ? normalizeClaudeModel(rawModel)
+          : rawModel;
 
     return {
       id: row.id,
@@ -986,7 +1033,8 @@ export class TranslateDatabase {
       model,
       liveModel: pDoc.liveModel,
       sttModel: pDoc.sttModel,
-      baseUrl: row.base_url || pDoc.baseUrl,
+      baseUrl: effectiveBaseUrl,
+      apiFormat: (row.api_format as ApiFormat) || 'auto',
       status: row.status as ApiKeyHealthStatus,
       inCooldown: row.status === 'cooldown',
     };
@@ -1003,7 +1051,7 @@ export class TranslateDatabase {
   getDecryptedKeyCandidates(
     provider: AIProviderId,
     user: UserAccount | null,
-    overrides?: { model?: string; baseUrl?: string }
+    overrides?: { model?: string; baseUrl?: string; apiFormat?: ApiFormat }
   ): DecryptedKeyCandidate[] {
     if (!user) return [];
     this.resetExpiredCooldowns();
@@ -1038,17 +1086,26 @@ export class TranslateDatabase {
       }
       if (!apiKey && provider !== 'custom') return null;
 
+      const effectiveBaseUrl = overrides?.baseUrl?.trim() || row.base_url || pDoc.baseUrl;
       const rawModel = overrides?.model?.trim() || row.model || pDoc.model;
+      const effectiveModel =
+        !effectiveBaseUrl && provider === 'gemini'
+          ? normalizeGeminiModel(rawModel)
+          : !effectiveBaseUrl && provider === 'claude'
+            ? normalizeClaudeModel(rawModel)
+            : rawModel;
+
       return {
         id: row.id,
         scope: row.scope as ApiKeyScope,
         label: row.label,
         provider,
         apiKey,
-        model: provider === 'gemini' ? normalizeGeminiModel(rawModel) : rawModel,
+        model: effectiveModel,
         liveModel: pDoc.liveModel,
         sttModel: pDoc.sttModel,
-        baseUrl: overrides?.baseUrl?.trim() || row.base_url || pDoc.baseUrl,
+        baseUrl: effectiveBaseUrl,
+        apiFormat: overrides?.apiFormat || (row.api_format as ApiFormat) || 'auto',
         status: row.status as ApiKeyHealthStatus,
         inCooldown: row.status === 'cooldown',
       };
@@ -1086,6 +1143,7 @@ export class TranslateDatabase {
           apiKey: '',
           model: overrides?.model?.trim() || pDoc.model,
           baseUrl: overrides?.baseUrl?.trim() || pDoc.baseUrl,
+          apiFormat: overrides?.apiFormat || 'auto',
           status: 'active',
           inCooldown: false,
         },
@@ -1301,19 +1359,26 @@ export class TranslateDatabase {
             });
           }
         }
+        if (typeof update.baseUrl === 'string') {
+          doc.providers[id].baseUrl = update.baseUrl.trim();
+        }
+        const hasCustomBase = Boolean(doc.providers[id].baseUrl?.trim());
         if (typeof update.model === 'string' && update.model.trim()) {
           doc.providers[id].model =
-            id === 'gemini' ? normalizeGeminiModel(update.model) : update.model.trim();
+            !hasCustomBase && id === 'gemini'
+              ? normalizeGeminiModel(update.model)
+              : !hasCustomBase && id === 'claude'
+                ? normalizeClaudeModel(update.model)
+                : update.model.trim();
         }
         if (typeof update.liveModel === 'string' && update.liveModel.trim()) {
           doc.providers[id].liveModel = update.liveModel.trim();
         }
         if (typeof update.sttModel === 'string' && update.sttModel.trim()) {
           doc.providers[id].sttModel =
-            id === 'gemini' ? normalizeGeminiModel(update.sttModel) : update.sttModel.trim();
-        }
-        if (typeof update.baseUrl === 'string') {
-          doc.providers[id].baseUrl = update.baseUrl.trim();
+            !hasCustomBase && id === 'gemini'
+              ? normalizeGeminiModel(update.sttModel)
+              : update.sttModel.trim();
         }
       }
     }

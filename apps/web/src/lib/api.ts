@@ -1,5 +1,6 @@
 import type {
   AIProviderId,
+  ApiFormat,
   ApiKeyPoolOverview,
   ApiKeyScope,
   AppSettings,
@@ -179,7 +180,7 @@ export const api = {
       ? Promise.resolve({
           status: 'ok',
           service: 'NCH-AgentTranslate (Standalone)',
-          version: '1.3.0',
+          version: '1.3.1',
           activeRooms: 0,
         })
       : apiFetch<{ status: string; service: string; version: string; activeRooms: number }>(
@@ -298,6 +299,7 @@ export const api = {
     apiKey: string;
     model?: string;
     baseUrl?: string;
+    apiFormat?: ApiFormat;
   }): Promise<ManagedApiKey> =>
     currentRuntimeMode === 'standalone'
       ? standaloneStore.addApiKey(getAuthToken(), payload)
@@ -306,6 +308,23 @@ export const api = {
           body: JSON.stringify(payload),
         }),
 
+  discoverModels: (payload: {
+    baseUrl?: string;
+    apiKey?: string;
+    apiFormat?: ApiFormat;
+    keyId?: string;
+    provider?: AIProviderId;
+  }): Promise<{ ok: boolean; models: string[]; endpoint: string; error?: string }> =>
+    currentRuntimeMode === 'standalone'
+      ? standaloneStore.discoverModels(getAuthToken(), payload)
+      : apiFetch<{ ok: boolean; models: string[]; endpoint: string; error?: string }>(
+          '/api/api-keys/discover-models',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
+
   updateApiKey: (
     id: string,
     patch: {
@@ -313,6 +332,7 @@ export const api = {
       enabled?: boolean;
       model?: string | null;
       baseUrl?: string | null;
+      apiFormat?: ApiFormat;
       priority?: number;
       resetStatus?: boolean;
     }
@@ -346,6 +366,7 @@ export const api = {
     apiKey?: string;
     model?: string;
     baseUrl?: string;
+    apiFormat?: ApiFormat;
   }) =>
     currentRuntimeMode === 'standalone'
       ? standaloneStore.testProvider(getAuthToken(), payload)

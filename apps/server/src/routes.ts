@@ -5,6 +5,7 @@ import {
   LANGUAGES,
   matchGlossaryTerms,
   type AIProviderId,
+  type ApiFormat,
   type ApiKeyScope,
   type ContributionStatus,
   type ForeignLanguageCode,
@@ -13,6 +14,7 @@ import {
   type UserRole,
 } from '@nch/shared';
 import {
+  discoverGatewayModels,
   executeWithKeyPoolFailover,
   summarizeConferenceSession,
   testProviderConnection,
@@ -92,7 +94,7 @@ export function registerApiRoutes(
   app.get('/api/health', async () => ({
     status: 'ok',
     service: 'NCH-AgentTranslate',
-    version: '1.3.0',
+    version: '1.3.1',
     timestamp: new Date().toISOString(),
     activeRooms: roomManager.listActiveRooms().length,
   }));
@@ -271,6 +273,7 @@ export function registerApiRoutes(
       apiKey?: string;
       model?: string;
       baseUrl?: string;
+      apiFormat?: ApiFormat;
     };
 
     const scope: ApiKeyScope = body.scope === 'admin' ? 'admin' : 'user';
@@ -295,12 +298,69 @@ export function registerApiRoutes(
         apiKey: body.apiKey ?? '',
         model: body.model,
         baseUrl: body.baseUrl,
+        apiFormat: body.apiFormat,
       });
     } catch (err) {
       return reply.code(400).send({
         error: err instanceof Error ? err.message : 'Không thêm được API Key.',
       });
     }
+  });
+
+  app.post('/api/api-keys/discover-models', async (req, reply) => {
+    const user = requireAuthenticatedUser(req, reply, db);
+    if (!user) return;
+    const body = (req.body ?? {}) as {
+      baseUrl?: string;
+      apiKey?: string;
+      apiFormat?: ApiFormat;
+      keyId?: string;
+      provider?: AIProviderId;
+    };
+
+    let baseUrl = body.baseUrl?.trim() || '';
+    let apiKey = body.apiKey?.trim() || '';
+    let apiFormat: ApiFormat | undefined = body.apiFormat;
+
+    if (body.keyId) {
+      try {
+        const saved = db.getDecryptedKeyById(body.keyId, user);
+        if (saved) {
+          baseUrl = baseUrl || saved.baseUrl || '';
+          apiKey = apiKey || saved.apiKey || '';
+          apiFormat = apiFormat || saved.apiFormat;
+        }
+      } catch (err) {
+        return reply.code(403).send({
+          ok: false,
+          models: [],
+          endpoint: '',
+          error: err instanceof Error ? err.message : 'Không có quyền truy cập API Key này.',
+        });
+      }
+    }
+
+    if (!baseUrl) {
+      const defaults: Record<AIProviderId, string> = {
+        gemini: 'https://generativelanguage.googleapis.com/v1beta',
+        claude: 'https://api.anthropic.com/v1',
+        openai: 'https://api.openai.com/v1',
+        grok: 'https://api.x.ai/v1',
+        custom: '',
+      };
+      baseUrl = body.provider ? defaults[body.provider] : '';
+    }
+
+    if (!baseUrl) {
+      return reply.code(400).send({
+        ok: false,
+        models: [],
+        endpoint: '',
+        error: 'Vui lòng nhập Base URL cổng API trước khi tải danh sách Model.',
+      });
+    }
+
+    return discoverGatewayModels({ baseUrl, apiKey, apiFormat });
   });
 
   app.patch('/api/api-keys/:id', async (req, reply) => {
@@ -312,6 +372,7 @@ export function registerApiRoutes(
       enabled?: boolean;
       model?: string | null;
       baseUrl?: string | null;
+      apiFormat?: ApiFormat;
       priority?: number;
       resetStatus?: boolean;
     };
@@ -364,6 +425,7 @@ export function registerApiRoutes(
       apiKey: candidate.apiKey,
       model: candidate.model,
       baseUrl: candidate.baseUrl,
+      apiFormat: candidate.apiFormat,
     });
     if (res.ok) {
       db.markApiKeySuccess(candidate.id);
@@ -382,6 +444,7 @@ export function registerApiRoutes(
       apiKey?: string;
       model?: string;
       baseUrl?: string;
+      apiFormat?: ApiFormat;
     };
     if (!body.provider || !AI_PROVIDER_CATALOG[body.provider]) {
       return reply.code(400).send({ ok: false, message: 'Nhà cung cấp AI không hợp lệ.' });
@@ -395,12 +458,14 @@ export function registerApiRoutes(
         apiKey: body.apiKey.trim(),
         model: body.model?.trim() || settings.providers[body.provider].model,
         baseUrl: body.baseUrl?.trim() || settings.providers[body.provider].baseUrl,
+        apiFormat: body.apiFormat,
       });
     }
 
     const candidates = db.getDecryptedKeyCandidates(body.provider, user, {
       model: body.model,
       baseUrl: body.baseUrl,
+      apiFormat: body.apiFormat,
     });
     if (candidates.length === 0) {
       return {
@@ -418,6 +483,7 @@ export function registerApiRoutes(
           apiKey: c.apiKey,
           model: c.model,
           baseUrl: c.baseUrl,
+          apiFormat: c.apiFormat,
           keyId: c.id || undefined,
           keyScope: c.scope,
           keyLabel: c.label,
@@ -467,6 +533,7 @@ export function registerApiRoutes(
       apiKey: c.apiKey,
       model: c.model,
       baseUrl: c.baseUrl,
+      apiFormat: c.apiFormat,
       keyId: c.id || undefined,
       keyScope: c.scope,
       keyLabel: c.label,
@@ -793,6 +860,7 @@ export function registerApiRoutes(
       apiKey: c.apiKey,
       model: c.model,
       baseUrl: c.baseUrl,
+      apiFormat: c.apiFormat,
       keyId: c.id || undefined,
       keyScope: c.scope,
       keyLabel: c.label,
