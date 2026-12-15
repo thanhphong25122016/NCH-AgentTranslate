@@ -12,6 +12,9 @@ import {
 } from 'lucide-react';
 import {
   LANGUAGES,
+  MIN_ADMIN_PASSWORD_LENGTH,
+  MIN_USER_PASSWORD_LENGTH,
+  validatePasswordPolicy,
   type AppSettings,
   type GlossaryContribution,
   type UserAccount,
@@ -82,6 +85,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    const pwCheck = validatePasswordPolicy(newPassword, {
+      role: newRole,
+      username: newUsername,
+    });
+    if (!pwCheck.ok) {
+      setBanner({ type: 'error', text: pwCheck.error ?? 'Mật khẩu chưa đạt yêu cầu bảo mật.' });
+      return;
+    }
     setCreating(true);
     setBanner(null);
     try {
@@ -150,7 +161,15 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!resetTarget || resetPasswordDraft.trim().length < 6) return;
+    if (!resetTarget) return;
+    const pwCheck = validatePasswordPolicy(resetPasswordDraft, {
+      role: resetTarget.role,
+      username: resetTarget.username,
+    });
+    if (!pwCheck.ok) {
+      setBanner({ type: 'error', text: pwCheck.error ?? 'Mật khẩu đặt lại chưa đạt yêu cầu bảo mật.' });
+      return;
+    }
     try {
       await api.adminUpdateUser(resetTarget.id, { newPassword: resetPasswordDraft.trim() });
       setBanner({
@@ -352,14 +371,26 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </select>
             </div>
             <div className="field">
-              <label>Mật khẩu khởi tạo *</label>
+              <label>
+                Mật khẩu khởi tạo * (
+                {newRole === 'admin'
+                  ? `≥ ${MIN_ADMIN_PASSWORD_LENGTH} ký tự, HOA + thường + số`
+                  : `≥ ${MIN_USER_PASSWORD_LENGTH} ký tự, chữ + số`}
+                )
+              </label>
               <input
                 id="admin-new-password"
                 type="password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Tối thiểu 6 ký tự"
-                minLength={6}
+                placeholder={
+                  newRole === 'admin'
+                    ? `Tối thiểu ${MIN_ADMIN_PASSWORD_LENGTH} ký tự (HOA, thường, số)`
+                    : `Tối thiểu ${MIN_USER_PASSWORD_LENGTH} ký tự (chữ và số)`
+                }
+                minLength={
+                  newRole === 'admin' ? MIN_ADMIN_PASSWORD_LENGTH : MIN_USER_PASSWORD_LENGTH
+                }
                 required
               />
             </div>
@@ -597,12 +628,22 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </button>
             </div>
             <div className="field">
-              <label>Mật khẩu mới (tối thiểu 6 ký tự)</label>
+              <label>
+                Mật khẩu mới (
+                {resetTarget.role === 'admin'
+                  ? `tối thiểu ${MIN_ADMIN_PASSWORD_LENGTH} ký tự gồm HOA, thường, số`
+                  : `tối thiểu ${MIN_USER_PASSWORD_LENGTH} ký tự gồm chữ và số`}
+                )
+              </label>
               <input
                 type="password"
                 value={resetPasswordDraft}
                 onChange={(e) => setResetPasswordDraft(e.target.value)}
-                minLength={6}
+                minLength={
+                  resetTarget.role === 'admin'
+                    ? MIN_ADMIN_PASSWORD_LENGTH
+                    : MIN_USER_PASSWORD_LENGTH
+                }
                 required
               />
             </div>

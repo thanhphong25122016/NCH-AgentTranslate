@@ -8,14 +8,19 @@ import {
   buildOpenAIChatUrl,
   buildVerbatimTranscriptionPrompt,
   classifyFailoverError,
+  hasThirdPartyGatewayConfig,
   isGemini4TextModel,
+  isOfficialAiProvider,
   matchGlossaryTerms,
+  neutralizeSpreadsheetFormula,
   normalizeClaudeModel,
   normalizeGeminiModel,
   resolveEffectiveApiFormat,
+  sanitizeImportedSpreadsheetCell,
   sanitizeVerbatimTranscript,
   SEED_GLOSSARY_TERMS,
   selectRelevantGlossaryTerms,
+  validatePasswordPolicy,
   type GlossaryTerm,
 } from './index.js';
 
@@ -171,4 +176,51 @@ test('selectRelevantGlossaryTerms and sanitizeVerbatimTranscript prevent PICU te
     sanitizeVerbatimTranscript('"Hãy thử dịch cho tôi hội thảo chuyên ngành hô hấp"'),
     'Hãy thử dịch cho tôi hội thảo chuyên ngành hô hấp'
   );
+});
+
+test('v1.5.0 security helpers: password policy, third-party gateway detection, and formula injection guards', () => {
+  // Admin password policy (>= 10 chars, upper, lower, digit)
+  assert.equal(validatePasswordPolicy('Short1A', { role: 'admin' }).ok, false);
+  assert.equal(validatePasswordPolicy('lowercase1234', { role: 'admin' }).ok, false);
+  assert.equal(validatePasswordPolicy('NoDigitsHere!', { role: 'admin' }).ok, false);
+  assert.equal(validatePasswordPolicy('Admin@2026', { role: 'admin' }).ok, false); // weak denylist
+  assert.equal(validatePasswordPolicy('HospitalOwner#2026', { role: 'admin', username: 'admin' }).ok, true);
+
+  // User password policy (>= 8 chars, letter + digit)
+  assert.equal(validatePasswordPolicy('Doc123', { role: 'viewer' }).ok, false);
+  assert.equal(validatePasswordPolicy('OnlyLetters', { role: 'viewer' }).ok, false);
+  assert.equal(validatePasswordPolicy('Doctor2026', { role: 'viewer', username: 'bs.lan' }).ok, true);
+
+  // Third-party gateway detection
+  assert.equal(isOfficialAiProvider('gemini'), true);
+  assert.equal(isOfficialAiProvider('openai'), true);
+  assert.equal(isOfficialAiProvider('claude'), true);
+  assert.equal(isOfficialAiProvider('grok'), true);
+  assert.equal(isOfficialAiProvider('custom'), false);
+
+  assert.equal(hasThirdPartyGatewayConfig({ provider: 'custom' }), true);
+  assert.equal(
+    hasThirdPartyGatewayConfig({ provider: 'gemini', baseUrl: 'https://api.kingofapi.store' }),
+    true
+  );
+  assert.equal(hasThirdPartyGatewayConfig({ provider: 'openai', apiFormat: 'openai' }), true);
+  assert.equal(
+    hasThirdPartyGatewayConfig({ provider: 'gemini', baseUrl: '', apiFormat: 'auto' }),
+    false
+  );
+
+  // Formula injection neutralization on export & sanitization on import
+  assert.equal(neutralizeSpreadsheetFormula('=CMD|"/C calc"!A0'), '\'=CMD|"/C calc"!A0');
+  assert.equal(neutralizeSpreadsheetFormula('+1+1'), "'+1+1");
+  assert.equal(neutralizeSpreadsheetFormula('-2+3'), "'-2+3");
+  assert.equal(neutralizeSpreadsheetFormula('@SUM(A1)'), "'@SUM(A1)");
+  assert.equal(neutralizeSpreadsheetFormula('\t=HYPERLINK("http://x")'), '\'\t=HYPERLINK("http://x")');
+  assert.equal(neutralizeSpreadsheetFormula('Tetralogy of Fallot'), 'Tetralogy of Fallot');
+
+  assert.equal(sanitizeImportedSpreadsheetCell('=HYPERLINK("http://evil","x")'), 'HYPERLINK("http://evil","x")');
+  assert.equal(sanitizeImportedSpreadsheetCell("'+1+1"), '1+1');
+  assert.equal(sanitizeImportedSpreadsheetCell('-2+3'), '2+3');
+  assert.equal(sanitizeImportedSpreadsheetCell('@SUM(A1)'), 'SUM(A1)');
+  assert.equal(sanitizeImportedSpreadsheetCell('beta-blocker'), 'beta-blocker');
+  assert.throws(() => sanitizeImportedSpreadsheetCell('a'.repeat(501), 500));
 });

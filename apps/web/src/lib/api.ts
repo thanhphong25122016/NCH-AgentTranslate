@@ -180,7 +180,7 @@ export const api = {
       ? Promise.resolve({
           status: 'ok',
           service: 'NCH-AgentTranslate (Standalone)',
-          version: '1.4.2',
+          version: '1.5.0',
           activeRooms: 0,
         })
       : apiFetch<{ status: string; service: string; version: string; activeRooms: number }>(
@@ -192,6 +192,23 @@ export const api = {
     currentRuntimeMode === 'standalone'
       ? standaloneStore.authMe(getAuthToken())
       : apiFetch<AuthStatusResponse>('/api/auth/me'),
+
+  setupInitialAdmin: async (payload: {
+    username: string;
+    displayName?: string;
+    department?: string;
+    password: string;
+  }): Promise<AuthSessionResponse> => {
+    const res =
+      currentRuntimeMode === 'standalone'
+        ? await standaloneStore.setupInitialAdmin(payload)
+        : await apiFetch<AuthSessionResponse>('/api/auth/setup-admin', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+    setAuthToken(res.token);
+    return res;
+  },
 
   login: async (username: string, password: string): Promise<AuthSessionResponse> => {
     const res =

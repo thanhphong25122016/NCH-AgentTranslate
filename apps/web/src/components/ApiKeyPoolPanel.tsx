@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import {
   AI_PROVIDER_CATALOG,
+  OFFICIAL_AI_PROVIDERS,
   type AIProviderId,
   type ApiFormat,
   type ApiKeyPoolOverview,
@@ -32,7 +33,8 @@ import {
 import { api, getRuntimeMode } from '../lib/api';
 import { getNativeShellKind, isNativeNoCorsShell } from '../lib/nativeHttp';
 
-const PROVIDER_ORDER: AIProviderId[] = ['custom', 'gemini', 'claude', 'openai', 'grok'];
+const ADMIN_PROVIDER_ORDER: AIProviderId[] = ['custom', 'gemini', 'claude', 'openai', 'grok'];
+const OFFICIAL_PROVIDER_ORDER: AIProviderId[] = [...OFFICIAL_AI_PROVIDERS];
 const RELEASES_URL = 'https://github.com/thanhphong25122016/NCH-AgentTranslate/releases/latest';
 
 const SOURCE_LABELS: Record<AIProviderId, { short: string; tag?: string }> = {
@@ -41,6 +43,14 @@ const SOURCE_LABELS: Record<AIProviderId, { short: string; tag?: string }> = {
   claude: { short: 'Anthropic Claude (Chính hãng)' },
   openai: { short: 'OpenAI GPT (Chính hãng)' },
   grok: { short: 'xAI Grok' },
+};
+
+const OFFICIAL_KEY_HINTS: Record<AIProviderId, string> = {
+  gemini: 'AIza...',
+  openai: 'sk-...',
+  claude: 'sk-ant-...',
+  grok: 'xai-...',
+  custom: 'sk-... (kèm Base URL)',
 };
 
 const API_FORMAT_LABELS: Record<ApiFormat, string> = {
@@ -122,16 +132,31 @@ interface WizardFormState {
   showAdvanced: boolean;
 }
 
-const createDefaultWizard = (settings: AppSettings | null): WizardFormState => ({
-  provider: 'custom',
-  label: '',
-  apiKey: '',
-  baseUrl: 'https://api.kingofapi.store',
-  model: settings?.providers.custom.model || 'gemini-4-neon',
-  apiFormat: 'auto',
-  showSecret: false,
-  showAdvanced: false,
-});
+const createDefaultWizard = (
+  settings: AppSettings | null,
+  allowThirdParty: boolean
+): WizardFormState =>
+  allowThirdParty
+    ? {
+        provider: 'custom',
+        label: '',
+        apiKey: '',
+        baseUrl: 'https://api.kingofapi.store',
+        model: settings?.providers.custom.model || 'gemini-4-neon',
+        apiFormat: 'auto',
+        showSecret: false,
+        showAdvanced: false,
+      }
+    : {
+        provider: 'gemini',
+        label: '',
+        apiKey: '',
+        baseUrl: '',
+        model: settings?.providers.gemini.model || AI_PROVIDER_CATALOG.gemini.defaultTextModel,
+        apiFormat: 'auto',
+        showSecret: false,
+        showAdvanced: false,
+      };
 
 export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
   currentUser,
@@ -151,8 +176,8 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
   const [banner, setBanner] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
 
   const [wizards, setWizards] = useState<Record<ApiKeyScope, WizardFormState>>(() => ({
-    admin: createDefaultWizard(settings),
-    user: createDefaultWizard(settings),
+    admin: createDefaultWizard(settings, true),
+    user: createDefaultWizard(settings, currentUser?.role === 'admin'),
   }));
   const [submittingScope, setSubmittingScope] = useState<ApiKeyScope | null>(null);
   const [discoveringScope, setDiscoveringScope] = useState<ApiKeyScope | null>(null);
@@ -191,6 +216,18 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
     void loadPool();
   }, [currentUser?.id, currentUser?.role]);
 
+  // Reset user wizard cleanly if switching to a non-admin role so third-party fields are never retained
+  useEffect(() => {
+    if (!isAdmin) {
+      setWizards((prev) => ({
+        ...prev,
+        user: createDefaultWizard(settings, false),
+      }));
+      setDiscoveredModels({ admin: [], user: [] });
+      setDiscoverNotices({});
+    }
+  }, [isAdmin]);
+
   const patchWizard = (scope: ApiKeyScope, patch: Partial<WizardFormState>) => {
     setWizards((prev) => ({
       ...prev,
@@ -199,12 +236,14 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
   };
 
   const selectWizardProvider = (scope: ApiKeyScope, pid: AIProviderId) => {
+    if (!isAdmin && pid === 'custom') return;
     const meta = AI_PROVIDER_CATALOG[pid];
     const defaultModel = settings?.providers[pid]?.model || meta.defaultTextModel;
     patchWizard(scope, {
       provider: pid,
       model: defaultModel,
-      baseUrl: pid === 'custom' ? wizards[scope].baseUrl || 'https://api.kingofapi.store' : '',
+      baseUrl:
+        isAdmin && pid === 'custom' ? wizards[scope].baseUrl || 'https://api.kingofapi.store' : '',
       apiFormat: 'auto',
     });
     setDiscoverNotices((prev) => ({ ...prev, [scope]: undefined }));
@@ -212,6 +251,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
   };
 
   const applyPreset = (scope: ApiKeyScope, preset: GatewayPreset) => {
+    if (!isAdmin) return;
     patchWizard(scope, {
       provider: 'custom',
       baseUrl: preset.baseUrl,
@@ -241,6 +281,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
   };
 
   const handleDiscoverModels = async (scope: ApiKeyScope) => {
+    if (!isAdmin) return;
     const w = wizards[scope];
     const cleanBase = w.baseUrl.trim();
     if (w.provider === 'custom' && !cleanBase) {
@@ -304,8 +345,15 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
 
   const handleAddAndTest = async (scope: ApiKeyScope) => {
     const w = wizards[scope];
+    if (!isAdmin && w.provider === 'custom') {
+      setBanner({
+        type: 'error',
+        text: 'Chỉ Quản trị viên cao nhất (admin) mới được phép cấu hình cổng API bên thứ 3.',
+      });
+      return;
+    }
     const cleanKey = w.apiKey.trim();
-    const cleanBase = w.baseUrl.trim();
+    const cleanBase = isAdmin ? w.baseUrl.trim() : '';
     const cleanModel = w.model.trim() || AI_PROVIDER_CATALOG[w.provider].defaultTextModel;
 
     if (!cleanKey && w.provider !== 'custom') {
@@ -315,7 +363,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
       });
       return;
     }
-    if (w.provider === 'custom' && !cleanBase) {
+    if (isAdmin && w.provider === 'custom' && !cleanBase) {
       setBanner({
         type: 'error',
         text: 'Vui lòng nhập Base URL cổng API (VD: https://api.kingofapi.store).',
@@ -332,8 +380,12 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
         label: w.label.trim() || `${SOURCE_LABELS[w.provider].short.split(' (')[0]} (${cleanModel})`,
         apiKey: cleanKey,
         model: cleanModel,
-        baseUrl: w.provider === 'custom' ? cleanBase : cleanBase || undefined,
-        apiFormat: w.provider === 'custom' || cleanBase ? w.apiFormat : 'auto',
+        ...(isAdmin
+          ? {
+              baseUrl: w.provider === 'custom' ? cleanBase : cleanBase || undefined,
+              apiFormat: w.provider === 'custom' || cleanBase ? w.apiFormat : 'auto',
+            }
+          : {}),
       });
 
       // Clear key field immediately so user can easily add a 2nd backup key if desired
@@ -541,13 +593,19 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
   };
 
   const renderSimpleWizardAndList = (scope: ApiKeyScope, keys: ManagedApiKey[]) => {
+    const allowThirdParty = isAdmin;
+    const visibleProviders = allowThirdParty ? ADMIN_PROVIDER_ORDER : OFFICIAL_PROVIDER_ORDER;
     const w = wizards[scope];
-    const meta = AI_PROVIDER_CATALOG[w.provider];
-    const liveModels = discoveredModels[scope] ?? [];
+    const effectiveProvider: AIProviderId =
+      !allowThirdParty && w.provider === 'custom' ? 'gemini' : w.provider;
+    const meta = AI_PROVIDER_CATALOG[effectiveProvider];
+    const liveModels = allowThirdParty ? (discoveredModels[scope] ?? []) : [];
     const suggestedModels = Array.from(new Set([...liveModels, ...meta.availableTextModels]));
-    const datalistId = `wizard-models-${scope}-${w.provider}`;
-    const discoverNote = discoverNotices[scope];
-    const isGeminiWithSkKey = w.provider === 'gemini' && w.apiKey.trim().startsWith('sk-');
+    const datalistId = `wizard-models-${scope}-${effectiveProvider}`;
+    const discoverNote = allowThirdParty ? discoverNotices[scope] : undefined;
+    const isGeminiWithSkKey =
+      allowThirdParty && effectiveProvider === 'gemini' && w.apiKey.trim().startsWith('sk-');
+    const keyHint = allowThirdParty ? meta.keyPrefixHint : OFFICIAL_KEY_HINTS[effectiveProvider];
 
     return (
       <div>
@@ -578,11 +636,11 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
           {/* Step 1: Choose Source */}
           <div>
             <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-muted)', marginBottom: 6 }}>
-              Bước 1: Chọn loại nguồn API Key
+              Bước 1: Chọn hãng AI {allowThirdParty ? 'hoặc cổng API' : 'chính thức'}
             </div>
             <div className="apikey-source-tabs">
-              {PROVIDER_ORDER.map((pid) => {
-                const active = w.provider === pid;
+              {visibleProviders.map((pid) => {
+                const active = effectiveProvider === pid;
                 const info = SOURCE_LABELS[pid];
                 return (
                   <button
@@ -614,8 +672,8 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
             </div>
           </div>
 
-          {/* Quick 1-click presets when Third-Party Gateway is selected */}
-          {w.provider === 'custom' && (
+          {/* Quick 1-click presets when Third-Party Gateway is selected (ADMIN ONLY) */}
+          {allowThirdParty && effectiveProvider === 'custom' && (
             <>
               <div className="apikey-preset-row">
                 <span style={{ fontSize: 12, fontWeight: 600, color: '#6b21a8' }}>
@@ -656,7 +714,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     Các cổng ngoài như <code>kingofapi.store</code> thường chặn kết nối trực tiếp từ
                     trình duyệt (lỗi CORS <code>Failed to fetch</code>). Để dùng{' '}
                     <strong>KingOfAPI không bị chặn CORS</strong>, bạn chỉ cần mở bằng{' '}
-                    <strong>Ứng dụng cài đặt Windows (.exe) hoặc Android (.apk) v1.4.2</strong>!
+                    <strong>Ứng dụng cài đặt Windows (.exe) hoặc Android (.apk) v1.5.0</strong>!
                   </div>
                   <a
                     href={RELEASES_URL}
@@ -665,7 +723,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     className="btn btn--primary btn--sm"
                     style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
                   >
-                    <Download size={13} /> Tải bản Windows / APK v1.4.2
+                    <Download size={13} /> Tải bản Windows / APK v1.5.0
                   </a>
                 </div>
               )}
@@ -674,7 +732,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
 
           {/* Step 2: Clean Spacious Fields */}
           <div className="apikey-form-grid">
-            {w.provider === 'custom' && (
+            {allowThirdParty && effectiveProvider === 'custom' && (
               <div className="field">
                 <label>Base URL cổng API (copy từ mục Quickstart của nhà cung cấp)</label>
                 <input
@@ -688,11 +746,11 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
 
             <div className="field">
               <label>
-                Dán API Key ({meta.keyPrefixHint})
+                Dán API Key ({keyHint})
               </label>
               <div style={{ display: 'flex', gap: 6 }}>
                 <input
-                  id={`input-add-${scope}-${w.provider}`}
+                  id={`input-add-${scope}-${effectiveProvider}`}
                   type={w.showSecret ? 'text' : 'password'}
                   value={w.apiKey}
                   onChange={(e) => patchWizard(scope, { apiKey: e.target.value })}
@@ -720,17 +778,19 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                   placeholder={`VD: ${meta.defaultTextModel}`}
                   style={{ flex: 1 }}
                 />
-                <button
-                  type="button"
-                  className="btn btn--sm"
-                  disabled={discoveringScope === scope}
-                  onClick={() => void handleDiscoverModels(scope)}
-                  title="Tự tải danh sách mã Model thật từ cổng API"
-                  style={{ whiteSpace: 'nowrap' }}
-                >
-                  <Download size={13} />
-                  {discoveringScope === scope ? 'Đang tải...' : 'Tải Model'}
-                </button>
+                {allowThirdParty && (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={discoveringScope === scope}
+                    onClick={() => void handleDiscoverModels(scope)}
+                    title="Tự tải danh sách mã Model thật từ cổng API"
+                    style={{ whiteSpace: 'nowrap' }}
+                  >
+                    <Download size={13} />
+                    {discoveringScope === scope ? 'Đang tải...' : 'Tải Model'}
+                  </button>
+                )}
               </div>
               <datalist id={datalistId}>
                 {suggestedModels.map((m) => (
@@ -740,7 +800,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
             </div>
           </div>
 
-          {/* Helpful 1-click redirect if user pasted a third-party sk-... key into Google Gemini */}
+          {/* Helpful 1-click redirect if Admin pasted a third-party sk-... key into Google Gemini */}
           {isGeminiWithSkKey && (
             <div
               style={{
@@ -779,7 +839,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
             </div>
           )}
 
-          {/* Discovered models dropdown + status */}
+          {/* Discovered models dropdown + status (ADMIN ONLY) */}
           {discoverNote && (
             <div
               className={`notice-banner ${discoverNote.ok ? '' : 'notice-banner--error'}`}
@@ -816,12 +876,14 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
               style={{ background: 'transparent', color: 'var(--ink-muted)' }}
               onClick={() => patchWizard(scope, { showAdvanced: !w.showAdvanced })}
             >
-              Tùy chọn nâng cao (Tên gợi nhớ · Định dạng API)
+              {allowThirdParty
+                ? 'Tùy chọn nâng cao (Tên gợi nhớ · Định dạng API)'
+                : 'Tùy chọn nâng cao (Tên gợi nhớ)'}
               {w.showAdvanced ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
             </button>
 
             <button
-              id={`btn-add-${scope}-${w.provider}`}
+              id={`btn-add-${scope}-${effectiveProvider}`}
               type="button"
               className="btn btn--primary"
               disabled={submittingScope === scope}
@@ -839,23 +901,27 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                 <input
                   value={w.label}
                   onChange={(e) => patchWizard(scope, { label: e.target.value })}
-                  placeholder="VD: KingOfAPI Gemini Neon #1"
+                  placeholder={
+                    allowThirdParty ? 'VD: KingOfAPI Gemini Neon #1' : 'VD: Gemini cá nhân #1'
+                  }
                 />
               </div>
-              <div className="field">
-                <label>Định dạng giao tiếp API</label>
-                <select
-                  value={w.apiFormat}
-                  onChange={(e) => patchWizard(scope, { apiFormat: e.target.value as ApiFormat })}
-                >
-                  {(Object.keys(API_FORMAT_LABELS) as ApiFormat[]).map((fmt) => (
-                    <option key={fmt} value={fmt}>
-                      {API_FORMAT_LABELS[fmt]}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              {w.provider !== 'custom' && (
+              {allowThirdParty && (
+                <div className="field">
+                  <label>Định dạng giao tiếp API</label>
+                  <select
+                    value={w.apiFormat}
+                    onChange={(e) => patchWizard(scope, { apiFormat: e.target.value as ApiFormat })}
+                  >
+                    {(Object.keys(API_FORMAT_LABELS) as ApiFormat[]).map((fmt) => (
+                      <option key={fmt} value={fmt}>
+                        {API_FORMAT_LABELS[fmt]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {allowThirdParty && effectiveProvider !== 'custom' && (
                 <div className="field">
                   <label>Base URL riêng (để trống nếu dùng máy chủ chính hãng)</label>
                   <input
@@ -949,7 +1015,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                           Model: <strong>{k.model}</strong>
                         </span>
                       )}
-                      {k.baseUrl && (
+                      {allowThirdParty && k.baseUrl && (
                         <span style={{ wordBreak: 'break-all' }}>
                           · Cổng: <code>{k.baseUrl}</code>
                         </span>
@@ -1033,6 +1099,9 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
     );
   };
 
+  const hasHiddenAdminSystemPool =
+    !isAdmin && (pool?.adminProviderCounts.custom?.total ?? 0) > 0;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {banner && (
@@ -1060,8 +1129,17 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
             <strong>
               Ứng dụng Cài đặt {shellKind === 'desktop' ? 'Windows / macOS' : 'Android / iOS'} (Native HTTP):
             </strong>{' '}
-            Đã bật kết nối trực tiếp không bị trình duyệt chặn CORS — hỗ trợ hoàn hảo{' '}
-            <strong>KingOfAPI (Gemini Neon, Claude)</strong>, OpenRouter, Gemini, OpenAI, Grok!
+            {isAdmin ? (
+              <>
+                Đã bật kết nối trực tiếp không bị trình duyệt chặn CORS — hỗ trợ hoàn hảo{' '}
+                <strong>KingOfAPI (Gemini Neon, Claude)</strong>, OpenRouter, Gemini, OpenAI, Grok!
+              </>
+            ) : (
+              <>
+                Kết nối trực tiếp ổn định tới các nhà cung cấp AI chính thức (Google Gemini, OpenAI,
+                Anthropic Claude, xAI Grok) hoặc Máy chủ Bệnh viện.
+              </>
+            )}
           </span>
         </div>
       ) : isStandalone ? (
@@ -1070,18 +1148,28 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
           style={{ background: '#eff6ff', borderColor: '#bfdbfe', color: '#1e3a8a' }}
         >
           <span>
-            <strong>Chế độ Web trên Trình duyệt:</strong> Phù hợp dùng ngay với{' '}
-            <strong>Google Gemini chính hãng</strong>. Nếu bạn dùng{' '}
-            <strong>API bên thứ 3 (KingOfAPI...)</strong> bị trình duyệt chặn CORS, hãy cài{' '}
-            <a
-              href={RELEASES_URL}
-              target="_blank"
-              rel="noreferrer"
-              style={{ color: '#1d4ed8', fontWeight: 700 }}
-            >
-              bản Windows (.exe) hoặc Android (.apk) v1.4.2
-            </a>{' '}
-            hoặc nhập địa chỉ Máy chủ nội bộ ở phía trên.
+            {isAdmin ? (
+              <>
+                <strong>Chế độ Web trên Trình duyệt:</strong> Phù hợp dùng ngay với{' '}
+                <strong>Google Gemini chính hãng</strong>. Nếu bạn dùng{' '}
+                <strong>API bên thứ 3 (KingOfAPI...)</strong> bị trình duyệt chặn CORS, hãy cài{' '}
+                <a
+                  href={RELEASES_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: '#1d4ed8', fontWeight: 700 }}
+                >
+                  bản Windows (.exe) hoặc Android (.apk) v1.5.0
+                </a>{' '}
+                hoặc nhập địa chỉ Máy chủ nội bộ ở phía trên.
+              </>
+            ) : (
+              <>
+                <strong>Chế độ Web trên Trình duyệt:</strong> Hỗ trợ kết nối trực tiếp với các hãng AI
+                chính thức (Google Gemini, OpenAI, Anthropic Claude, xAI Grok) hoặc kết nối Máy chủ
+                Bệnh viện ở phía trên.
+              </>
+            )}
           </span>
         </div>
       ) : null}
@@ -1126,46 +1214,61 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
           {isAdmin ? (
             renderSimpleWizardAndList('admin', pool?.adminKeys ?? [])
           ) : (
-            <div className="provider-grid">
-              {PROVIDER_ORDER.map((pid) => {
-                const meta = AI_PROVIDER_CATALOG[pid];
-                const counts = pool?.adminProviderCounts[pid] ?? { total: 0, active: 0, cooldown: 0 };
-                const effective = pool?.effectiveSourceByProvider[pid] ?? 'none';
-                const ready = counts.total > 0;
-                return (
-                  <div
-                    key={`readonly-admin-${pid}`}
-                    className={`provider-card ${ready ? 'provider-card--configured' : ''}`}
-                    style={{ gap: 8 }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <strong style={{ fontSize: 14.5 }}>{meta.name}</strong>
-                      <span
-                        className={`status-chip ${ready ? '' : 'status-chip--warn'}`}
-                        style={{ fontSize: 11.5, padding: '3px 9px' }}
-                      >
-                        {ready ? (
-                          <>
-                            <Lock size={11} /> Đã cấp sẵn ({counts.active}/{counts.total} Key)
-                          </>
-                        ) : (
-                          'Chưa cấu hình'
-                        )}
-                      </span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {hasHiddenAdminSystemPool && (
+                <div
+                  className="notice-banner"
+                  style={{ background: '#ecfdf5', borderColor: '#6ee7b7', color: '#065f46', margin: 0 }}
+                >
+                  <span>
+                    <Lock size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                    <strong>API Quản trị mặc định đã sẵn sàng:</strong> Quản trị viên đã cấu hình nguồn
+                    AI dùng chung cho toàn hệ thống — bạn có thể bắt đầu phiên dịch ngay mà không cần
+                    thêm Key cá nhân.
+                  </span>
+                </div>
+              )}
+              <div className="provider-grid">
+                {OFFICIAL_PROVIDER_ORDER.map((pid) => {
+                  const meta = AI_PROVIDER_CATALOG[pid];
+                  const counts = pool?.adminProviderCounts[pid] ?? { total: 0, active: 0, cooldown: 0 };
+                  const effective = pool?.effectiveSourceByProvider[pid] ?? 'none';
+                  const ready = counts.total > 0;
+                  return (
+                    <div
+                      key={`readonly-admin-${pid}`}
+                      className={`provider-card ${ready ? 'provider-card--configured' : ''}`}
+                      style={{ gap: 8 }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <strong style={{ fontSize: 14.5 }}>{meta.name}</strong>
+                        <span
+                          className={`status-chip ${ready ? '' : 'status-chip--warn'}`}
+                          style={{ fontSize: 11.5, padding: '3px 9px' }}
+                        >
+                          {ready ? (
+                            <>
+                              <Lock size={11} /> Đã cấp sẵn ({counts.active}/{counts.total} Key)
+                            </>
+                          ) : (
+                            'Chưa cấu hình'
+                          )}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                        Nguồn đang chạy:{' '}
+                        <strong>
+                          {effective === 'user'
+                            ? 'API User bổ sung (của bạn)'
+                            : effective === 'admin'
+                              ? 'API Quản trị mặc định (bảo mật)'
+                              : 'Chưa có API Key'}
+                        </strong>
+                      </div>
                     </div>
-                    <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-                      Nguồn đang chạy:{' '}
-                      <strong>
-                        {effective === 'user'
-                          ? 'API User bổ sung (của bạn)'
-                          : effective === 'admin'
-                            ? 'API Quản trị mặc định (bảo mật)'
-                            : 'Chưa có API Key'}
-                      </strong>
-                    </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>
@@ -1182,9 +1285,19 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
               </h3>
               <p className="page-desc">
                 <KeyRound size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-                Tự thêm <strong>nhiều API Key cá nhân</strong> (KingOfAPI, Gemini, Claude, GPT...) để
-                tự động xoay vòng khi hết hạn mức.{' '}
-                <strong>Nếu chưa thêm ở đây, hệ thống mặc định chạy bằng API Quản trị ở Phần 1.</strong>
+                {isAdmin ? (
+                  <>
+                    Tự thêm <strong>nhiều API Key cá nhân</strong> (KingOfAPI, Gemini, Claude, GPT...) để
+                    tự động xoay vòng khi hết hạn mức.{' '}
+                    <strong>Nếu chưa thêm ở đây, hệ thống mặc định chạy bằng API Quản trị ở Phần 1.</strong>
+                  </>
+                ) : (
+                  <>
+                    Tự thêm <strong>nhiều API Key cá nhân chính thức</strong> (Google Gemini, OpenAI,
+                    Anthropic Claude, xAI Grok) để tự động xoay vòng khi hết hạn mức.{' '}
+                    <strong>Nếu chưa thêm ở đây, hệ thống mặc định chạy bằng API Quản trị ở Phần 1.</strong>
+                  </>
+                )}
               </p>
             </div>
           </div>

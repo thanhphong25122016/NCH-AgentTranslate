@@ -1,6 +1,6 @@
 {
   "name": "@nch/server",
-  "version": "1.0.0",
+  "version": "1.5.0",
   "type": "module",
   "main": "./dist/index.js",
   "scripts": {
@@ -18,8 +18,9 @@
     "@nch/shared": "*",
     "docx": "^9.2.0",
     "fastify": "^5.2.1",
-    "ws": "^8.18.1",
-    "xlsx": "^0.18.5"
+    "read-excel-file": "^9.3.28",
+    "write-excel-file": "^4.1.17",
+    "ws": "^8.18.1"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",

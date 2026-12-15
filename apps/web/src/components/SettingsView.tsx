@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Save, Server } from 'lucide-react';
 import {
   AI_PROVIDER_CATALOG,
+  OFFICIAL_AI_PROVIDERS,
   type AIProviderId,
   type AppSettings,
   type EngineMode,
@@ -18,7 +19,7 @@ interface SettingsViewProps {
   onUpdated: (next: AppSettings) => void;
 }
 
-const PROVIDER_ORDER: AIProviderId[] = ['gemini', 'openai', 'claude', 'grok', 'custom'];
+const ADMIN_PROVIDER_ORDER: AIProviderId[] = ['gemini', 'openai', 'claude', 'grok', 'custom'];
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
@@ -26,6 +27,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenLogin,
   onUpdated,
 }) => {
+  const isAdmin = currentUser?.role === 'admin';
+  const visibleProviders: AIProviderId[] = isAdmin
+    ? ADMIN_PROVIDER_ORDER
+    : [...OFFICIAL_AI_PROVIDERS];
+
   const [serverUrl, setServerUrl] = useState(getStoredServerUrl());
   const [engineMode, setEngineMode] = useState<EngineMode>(settings.engineMode);
   const [liveProvider, setLiveProvider] = useState<'gemini' | 'openai'>(settings.liveProvider);
@@ -132,10 +138,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) => setEngineMode(e.target.value as EngineMode)}
             >
               <option value="live_direct">
-                Live Siêu tốc (Gemini 4 Live Translate / OpenAI Realtime — tự động nhận cổng bên thứ 3 nếu có)
+                {isAdmin
+                  ? 'Live Siêu tốc (Gemini 4 Live Translate / OpenAI Realtime — tự động nhận cổng bên thứ 3 nếu có)'
+                  : 'Live Siêu tốc (Gemini 4 Live Translate / OpenAI Realtime)'}
               </option>
               <option value="expert_pipeline">
-                Chuyên gia Y khoa (Dịch bằng Claude / Gemini 4 Neon / GPT / Cổng API bên thứ 3)
+                {isAdmin
+                  ? 'Chuyên gia Y khoa (Dịch bằng Claude / Gemini 4 Neon / GPT / Cổng API bên thứ 3)'
+                  : 'Chuyên gia Y khoa (Dịch bằng Google Gemini / OpenAI / Anthropic Claude / xAI Grok)'}
               </option>
             </select>
           </div>
@@ -163,7 +173,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   <option value="gemini">Google Gemini Audio (Nhận tiếng Việt chuẩn, dùng Key Gemini)</option>
                   <option value="openai">OpenAI Transcribe (gpt-4o-mini-transcribe)</option>
-                  <option value="browser">Nhận diện trình duyệt (Miễn phí, ghép tốt với KingOfAPI / Claude / Gemini Neon)</option>
+                  <option value="browser">
+                    {isAdmin
+                      ? 'Nhận diện trình duyệt (Miễn phí, ghép tốt với KingOfAPI / Claude / Gemini Neon)'
+                      : 'Nhận diện trình duyệt (Miễn phí, ghép tốt với Claude / Gemini / GPT / Grok)'}
+                  </option>
                 </select>
               </div>
               <div className="field">
@@ -173,7 +187,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   disabled={!currentUser}
                   onChange={(e) => setTranslationProvider(e.target.value as AIProviderId)}
                 >
-                  {PROVIDER_ORDER.map((id) => (
+                  {!isAdmin && translationProvider === 'custom' && (
+                    <option value="custom">Mặc định hệ thống (Quản trị viên cấu hình)</option>
+                  )}
+                  {visibleProviders.map((id) => (
                     <option key={id} value={id}>
                       {AI_PROVIDER_CATALOG[id].name}
                     </option>
@@ -190,7 +207,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               disabled={!currentUser}
               onChange={(e) => setSummaryProvider(e.target.value as AIProviderId)}
             >
-              {PROVIDER_ORDER.map((id) => (
+              {!isAdmin && summaryProvider === 'custom' && (
+                <option value="custom">Mặc định hệ thống (Quản trị viên cấu hình)</option>
+              )}
+              {visibleProviders.map((id) => (
                 <option key={id} value={id}>
                   {AI_PROVIDER_CATALOG[id].name}
                 </option>

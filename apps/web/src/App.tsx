@@ -123,8 +123,11 @@ const InterpreterWorkspace: React.FC = () => {
 
   // Auth & RBAC state
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
-  const [defaultAdminActive, setDefaultAdminActive] = useState(false);
-  const [authModalMode, setAuthModalMode] = useState<'login' | 'change_password' | null>(null);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<
+    'setup_admin' | 'login' | 'change_password' | null
+  >(null);
+  const firstRunPromptedRef = useRef(false);
 
   // Language & Audio controls
   const [sourceLang, setSourceLang] = useState<LanguageCode>('en');
@@ -199,7 +202,11 @@ const InterpreterWorkspace: React.FC = () => {
       setEnableTts(s.enableTts);
       setCategories(cats);
       setCurrentUser(auth.user);
-      setDefaultAdminActive(auth.defaultAdminActive);
+      setNeedsAdminSetup(Boolean(auth.needsAdminSetup));
+      if (auth.needsAdminSetup && !auth.authenticated && !firstRunPromptedRef.current) {
+        firstRunPromptedRef.current = true;
+        setAuthModalMode('setup_admin');
+      }
       setServerOnline(true);
     } catch {
       setServerOnline(false);
@@ -1216,9 +1223,9 @@ const InterpreterWorkspace: React.FC = () => {
               id="btn-open-login"
               type="button"
               className="btn btn--sm"
-              onClick={() => setAuthModalMode('login')}
+              onClick={() => setAuthModalMode(needsAdminSetup ? 'setup_admin' : 'login')}
             >
-              <LogIn size={14} /> Đăng nhập
+              <LogIn size={14} /> {needsAdminSetup ? 'Thiết lập Quản trị' : 'Đăng nhập'}
             </button>
           )}
 
@@ -1238,7 +1245,7 @@ const InterpreterWorkspace: React.FC = () => {
         {currentUser?.mustChangePassword && (
           <div className="notice-banner notice-banner--warning">
             <span>
-              <strong>Bảo mật tài khoản Quản trị:</strong> Bạn đang dùng mật khẩu khởi tạo mặc định. Vui lòng đổi mật khẩu riêng để bảo vệ hệ thống.
+              <strong>Bảo mật tài khoản Quản trị:</strong> Tài khoản đang yêu cầu đặt mật khẩu mạnh riêng để bảo vệ hệ thống.
             </span>
             <button
               type="button"
@@ -1267,7 +1274,25 @@ const InterpreterWorkspace: React.FC = () => {
           </div>
         )}
 
-        {!currentUser && (tab === 'cabin' || tab === 'twoway') && (
+        {!currentUser && needsAdminSetup && (
+          <div className="notice-banner notice-banner--warning">
+            <span>
+              <strong>Khởi tạo lần đầu chưa hoàn tất:</strong> Hệ thống chưa có tài khoản Quản trị viên
+              (không dùng mật khẩu mặc định công khai). Hãy tự đặt tên đăng nhập và mật khẩu mạnh riêng
+              cho chủ sở hữu để kích hoạt hệ thống.
+            </span>
+            <button
+              id="btn-banner-setup-admin"
+              type="button"
+              className="btn btn--primary btn--sm"
+              onClick={() => setAuthModalMode('setup_admin')}
+            >
+              <Shield size={13} /> Thiết lập Quản trị lần đầu
+            </button>
+          </div>
+        )}
+
+        {!currentUser && !needsAdminSetup && (tab === 'cabin' || tab === 'twoway') && (
           <div className="notice-banner notice-banner--warning">
             <span>
               <strong>Chưa đăng nhập tài khoản:</strong> Người dùng chưa đăng nhập không thể sử dụng{' '}
@@ -1724,7 +1749,7 @@ const InterpreterWorkspace: React.FC = () => {
           <GlossaryView
             categories={categories}
             currentUser={currentUser}
-            onOpenLogin={() => setAuthModalMode('login')}
+            onOpenLogin={() => setAuthModalMode(needsAdminSetup ? 'setup_admin' : 'login')}
             onChanged={() => void loadInitialData()}
           />
         )}
@@ -1744,7 +1769,7 @@ const InterpreterWorkspace: React.FC = () => {
           <SettingsView
             settings={settings}
             currentUser={currentUser}
-            onOpenLogin={() => setAuthModalMode('login')}
+            onOpenLogin={() => setAuthModalMode(needsAdminSetup ? 'setup_admin' : 'login')}
             onUpdated={setSettings}
           />
         )}
@@ -1774,9 +1799,11 @@ const InterpreterWorkspace: React.FC = () => {
       {authModalMode && (
         <AuthModal
           mode={authModalMode}
-          defaultAdminActive={defaultAdminActive}
+          needsAdminSetup={needsAdminSetup}
+          currentUserRole={currentUser?.role}
           onSuccessLogin={(user) => {
             setCurrentUser(user);
+            setNeedsAdminSetup(false);
             void loadInitialData();
             setNotice({
               level: 'info',
@@ -1796,7 +1823,6 @@ const InterpreterWorkspace: React.FC = () => {
           }}
           onSuccessPasswordChange={() => {
             setCurrentUser((prev) => (prev ? { ...prev, mustChangePassword: false } : null));
-            setDefaultAdminActive(false);
             setNotice({ level: 'info', text: 'Đã cập nhật mật khẩu tài khoản thành công.' });
           }}
           onClose={() => setAuthModalMode(null)}

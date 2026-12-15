@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { readSheet } from 'read-excel-file/node';
+import { MAX_GLOSSARY_FILE_BYTES, MAX_GLOSSARY_ROWS } from '@nch/shared';
 import { createAppServer } from './index.js';
-import { DEFAULT_ADMIN_PASSWORD, DEFAULT_ADMIN_USERNAME } from './db.js';
 import {
   buildDocxExport,
   buildGlossaryExcelBuffer,
@@ -21,6 +22,45 @@ import {
   verifyPassword,
 } from './crypto.js';
 
+const TEST_ADMIN_USER = 'admin.nch';
+const TEST_ADMIN_PASS = 'HospitalOwner#2026';
+
+async function bootstrapAdmin(
+  app: Awaited<ReturnType<typeof createAppServer>>['app'],
+  username = TEST_ADMIN_USER,
+  password = TEST_ADMIN_PASS
+): Promise<{ token: string; headers: { authorization: string } }> {
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/auth/setup-admin',
+    payload: {
+      username,
+      displayName: 'Quản trị viên Hệ thống',
+      department: 'Ban Quản trị NCH',
+      password,
+    },
+  });
+  assert.equal(res.statusCode, 200, `Expected setup-admin 200, got ${res.statusCode}: ${res.body}`);
+  const data = res.json();
+  return {
+    token: data.token as string,
+    headers: { authorization: `Bearer ${data.token as string}` },
+  };
+}
+
+function buildMultipartPayload(filename: string, contentType: string, content: Buffer) {
+  const boundary = `----NCHTestBoundary${crypto.randomBytes(6).toString('hex')}`;
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${contentType}\r\n\r\n`,
+    'utf8'
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+  return {
+    payload: Buffer.concat([head, content, tail]),
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+  };
+}
+
 test('AES-256-GCM secret vault and scrypt password hashing work properly', () => {
   const key = crypto.randomBytes(32);
   const raw = 'AIzaSyTestSecretKey1234567890';
@@ -35,29 +75,225 @@ test('AES-256-GCM secret vault and scrypt password hashing work properly', () =>
   assert.equal(verifyPassword('WrongPass', pwHash), false);
 });
 
-test('Excel glossary template and export round-trip cleanly', () => {
-  const templateBuf = buildGlossaryTemplateBuffer();
-  const parsed = parseGlossarySpreadsheet(templateBuf, 'en');
+test('Safe Excel/CSV glossary importer & exporter: round-trip, Formula Injection protection, and size/row/cell limits', async () => {
+  // 1. Template .xlsx round-trip
+  const templateBuf = await buildGlossaryTemplateBuffer();
+  assert.equal(templateBuf.subarray(0, 2).toString('ascii'), 'PK');
+  const parsed = await parseGlossarySpreadsheet(templateBuf, 'en', 'NCH-Mau-TuDien-YKhoa.xlsx');
   assert.equal(parsed.length, 4);
   assert.equal(parsed[0].language, 'en');
   assert.equal(parsed[0].sourceTerm, 'Tetralogy of Fallot');
+  assert.equal(parsed[0].abbreviation, 'TOF');
+  assert.equal(parsed[1].language, 'fr');
   assert.equal(parsed[2].language, 'zh');
   assert.equal(parsed[3].language, 'ja');
 
-  const reExport = buildGlossaryExcelBuffer(
-    parsed.map((p, idx) => ({
+  // 2. Export .xlsx round-trip + Formula Injection neutralization on export AND import
+  const reExport = await buildGlossaryExcelBuffer([
+    ...parsed.map((p, idx) => ({
       ...p,
       id: `id-${idx}`,
       categoryId: 'cat-1',
       createdAt: '2026-12-10T00:00:00Z',
       updatedAt: '2026-12-10T00:00:00Z',
-    }))
+    })),
+    {
+      id: 'formula-1',
+      categoryId: 'cat-1',
+      language: 'en',
+      sourceTerm: '=CMD|\'/C calc\'!A0',
+      vietnameseTerm: '+HYPERLINK("http://evil.example","Click")',
+      abbreviation: '@SUM',
+      notes: '-2+3 dangerous note',
+      createdAt: '2026-12-10T00:00:00Z',
+      updatedAt: '2026-12-10T00:00:00Z',
+    },
+  ]);
+
+  // Verify raw exported .xlsx neutralizes formulas with leading single-quote (CWE-1236)
+  const rawSheet = await readSheet(reExport, 1, { worker: false });
+  assert.equal(rawSheet.length, 6); // header + 5 rows
+  const formulaRow = rawSheet[5];
+  assert.equal(formulaRow[1], "'=CMD|'/C calc'!A0");
+  assert.equal(formulaRow[2], "'+HYPERLINK(\"http://evil.example\",\"Click\")");
+  assert.equal(formulaRow[3], "'@SUM");
+  assert.equal(formulaRow[4], "'-2+3 dangerous note");
+
+  // Re-importing strips leading formula characters cleanly
+  const reparsed = await parseGlossarySpreadsheet(reExport, 'en', 'exported.xlsx');
+  assert.equal(reparsed.length, 5);
+  assert.equal(reparsed[4].sourceTerm.startsWith('='), false);
+  assert.equal(reparsed[4].vietnameseTerm.startsWith('+'), false);
+  assert.equal(reparsed[4].abbreviation?.startsWith('@'), false);
+  assert.equal(reparsed[4].notes?.startsWith('-'), false);
+
+  // 3. CSV import with BOM, quotes, and Formula Injection payloads
+  const csvSample = [
+    '\uFEFFNgôn ngữ,Thuật ngữ gốc,Bản dịch Tiếng Việt,Viết tắt,Ghi chú',
+    'en,"Ventricular Septal Defect","Thông liên thất, tim bẩm sinh",VSD,"=HYPERLINK(""http://evil"")"',
+    'fr,=SUM(A1:A5),+2+3,@TEST,-alert',
+  ].join('\r\n');
+  const csvParsed = await parseGlossarySpreadsheet(Buffer.from(csvSample, 'utf8'), 'en', 'terms.csv');
+  assert.equal(csvParsed.length, 2);
+  assert.equal(csvParsed[0].sourceTerm, 'Ventricular Septal Defect');
+  assert.equal(csvParsed[0].vietnameseTerm, 'Thông liên thất, tim bẩm sinh');
+  assert.equal(csvParsed[0].notes?.startsWith('='), false);
+  assert.equal(csvParsed[1].sourceTerm, 'SUM(A1:A5)');
+  assert.equal(csvParsed[1].vietnameseTerm, '2+3');
+  assert.equal(csvParsed[1].abbreviation, 'TEST');
+  assert.equal(csvParsed[1].notes, 'alert');
+
+  // 4. Security guards: empty file, oversize file, legacy .xls, binary NUL, too many rows, oversize cell
+  await assert.rejects(() => parseGlossarySpreadsheet(Buffer.alloc(0), 'en', 'empty.csv'));
+  await assert.rejects(() =>
+    parseGlossarySpreadsheet(Buffer.alloc(MAX_GLOSSARY_FILE_BYTES + 1, 0x41), 'en', 'huge.csv')
   );
-  const reparsed = parseGlossarySpreadsheet(reExport, 'en');
-  assert.equal(reparsed.length, 4);
+  await assert.rejects(() =>
+    parseGlossarySpreadsheet(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), 'en', 'old.xls')
+  );
+  await assert.rejects(() =>
+    parseGlossarySpreadsheet(Buffer.from('not-a-zip-file', 'utf8'), 'en', 'fake.xlsx')
+  );
+  await assert.rejects(() =>
+    parseGlossarySpreadsheet(Buffer.from('a,b\n\0binary', 'utf8'), 'en', 'bad.csv')
+  );
+
+  const tooManyLines = ['language,sourceTerm,vietnameseTerm'];
+  for (let i = 0; i <= MAX_GLOSSARY_ROWS; i++) {
+    tooManyLines.push(`en,Term${i},Nghia${i}`);
+  }
+  await assert.rejects(() =>
+    parseGlossarySpreadsheet(Buffer.from(tooManyLines.join('\n'), 'utf8'), 'en', 'many.csv')
+  );
+
+  const longCellCsv = `language,sourceTerm,vietnameseTerm\nen,${'A'.repeat(501)},Nghia`;
+  await assert.rejects(() =>
+    parseGlossarySpreadsheet(Buffer.from(longCellCsv, 'utf8'), 'en', 'long.csv')
+  );
 });
 
-test('RBAC: Admin login, Editor role grant, protected Glossary edits, and Contribution approval workflow', async () => {
+test('First-Run Admin Setup: zero public default password, env seeding, and upgrade persistence', async () => {
+  const prevUser = process.env.NCH_ADMIN_USERNAME;
+  const prevPass = process.env.NCH_ADMIN_PASSWORD;
+  delete process.env.NCH_ADMIN_USERNAME;
+  delete process.env.NCH_ADMIN_PASSWORD;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nch-firstrun-'));
+  const dbPath = path.join(tmpDir, 'firstrun.db');
+  const masterKey = crypto.randomBytes(32);
+
+  try {
+    // 1. Fresh install without env vars starts in First-Run Admin Setup mode
+    const srv1 = await createAppServer({
+      dataDir: tmpDir,
+      dbPath,
+      masterKey,
+      webDistDir: path.join(tmpDir, 'nonexistent'),
+    });
+
+    try {
+      const meBefore = await srv1.app.inject({ method: 'GET', url: '/api/auth/me' });
+      assert.equal(meBefore.statusCode, 200);
+      assert.equal(meBefore.json().needsAdminSetup, true);
+      assert.equal(meBefore.json().authenticated, false);
+
+      // Login before setup is rejected with 409
+      const earlyLogin = await srv1.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'admin', password: 'AnyPassword123' },
+      });
+      assert.equal(earlyLogin.statusCode, 409);
+
+      // Weak password in setup-admin is rejected with 400
+      const weakSetup = await srv1.app.inject({
+        method: 'POST',
+        url: '/api/auth/setup-admin',
+        payload: { username: 'owner.nch', password: 'weak' },
+      });
+      assert.equal(weakSetup.statusCode, 400);
+
+      // Strong password succeeds and auto-logs in
+      const goodSetup = await srv1.app.inject({
+        method: 'POST',
+        url: '/api/auth/setup-admin',
+        payload: {
+          username: 'owner.nch',
+          displayName: 'Trưởng khoa CNTT',
+          password: 'StrongOwnerPass#2026',
+        },
+      });
+      assert.equal(goodSetup.statusCode, 200);
+      assert.equal(goodSetup.json().user.role, 'admin');
+      assert.equal(goodSetup.json().user.username, 'owner.nch');
+      assert.equal(goodSetup.json().user.mustChangePassword, false);
+
+      // Running setup-admin a second time is strictly blocked (409)
+      const secondSetup = await srv1.app.inject({
+        method: 'POST',
+        url: '/api/auth/setup-admin',
+        payload: { username: 'attacker', password: 'AttackerPass#2026' },
+      });
+      assert.equal(secondSetup.statusCode, 409);
+    } finally {
+      await srv1.app.close();
+    }
+
+    // 2. Restarting with existing DB preserves the created admin (upgrade compatibility)
+    const srv2 = await createAppServer({
+      dataDir: tmpDir,
+      dbPath,
+      masterKey,
+      webDistDir: path.join(tmpDir, 'nonexistent'),
+    });
+    try {
+      const meAfter = await srv2.app.inject({ method: 'GET', url: '/api/auth/me' });
+      assert.equal(meAfter.json().needsAdminSetup, false);
+
+      const loginOk = await srv2.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'owner.nch', password: 'StrongOwnerPass#2026' },
+      });
+      assert.equal(loginOk.statusCode, 200);
+      assert.equal(loginOk.json().user.username, 'owner.nch');
+    } finally {
+      await srv2.app.close();
+    }
+
+    // 3. Fresh install WITH NCH_ADMIN_USERNAME & NCH_ADMIN_PASSWORD env vars seeds admin directly
+    process.env.NCH_ADMIN_USERNAME = 'sysadmin';
+    process.env.NCH_ADMIN_PASSWORD = 'EnvSeededAdmin#2026';
+    const envDbPath = path.join(tmpDir, 'env-seeded.db');
+    const srv3 = await createAppServer({
+      dataDir: tmpDir,
+      dbPath: envDbPath,
+      masterKey,
+      webDistDir: path.join(tmpDir, 'nonexistent'),
+    });
+    try {
+      const meEnv = await srv3.app.inject({ method: 'GET', url: '/api/auth/me' });
+      assert.equal(meEnv.json().needsAdminSetup, false);
+      const envLogin = await srv3.app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'sysadmin', password: 'EnvSeededAdmin#2026' },
+      });
+      assert.equal(envLogin.statusCode, 200);
+      assert.equal(envLogin.json().user.role, 'admin');
+    } finally {
+      await srv3.app.close();
+    }
+  } finally {
+    if (prevUser !== undefined) process.env.NCH_ADMIN_USERNAME = prevUser;
+    else delete process.env.NCH_ADMIN_USERNAME;
+    if (prevPass !== undefined) process.env.NCH_ADMIN_PASSWORD = prevPass;
+    else delete process.env.NCH_ADMIN_PASSWORD;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('RBAC: Admin setup, Editor role grant, protected Glossary edits, Excel upload/export, and Contribution approval workflow', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nch-rbac-'));
   const { app, db } = await createAppServer({
     dataDir: tmpDir,
@@ -70,6 +306,7 @@ test('RBAC: Admin login, Editor role grant, protected Glossary edits, and Contri
     const healthRes = await app.inject({ method: 'GET', url: '/api/health' });
     assert.equal(healthRes.statusCode, 200);
     assert.equal(healthRes.json().status, 'ok');
+    assert.equal(healthRes.json().version, '1.5.0');
 
     // Verify pediatric categories and 150+ terms seeded automatically
     const catRes = await app.inject({ method: 'GET', url: '/api/glossary/categories' });
@@ -100,27 +337,15 @@ test('RBAC: Admin login, Editor role grant, protected Glossary edits, and Contri
     });
     assert.equal(guestKeyRes.statusCode, 401);
 
-    // 1. Default Admin logs in and changes password
-    const loginRes = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: {
-        username: DEFAULT_ADMIN_USERNAME,
-        password: DEFAULT_ADMIN_PASSWORD,
-      },
-    });
-    assert.equal(loginRes.statusCode, 200);
-    const adminAuth = loginRes.json();
-    assert.equal(adminAuth.user.role, 'admin');
-    assert.equal(adminAuth.user.mustChangePassword, true);
-    const adminHeaders = { authorization: `Bearer ${adminAuth.token}` };
+    // 1. Initial Admin setup and password change
+    const { headers: adminHeaders } = await bootstrapAdmin(app);
 
     const changePwRes = await app.inject({
       method: 'POST',
       url: '/api/auth/change-password',
       headers: adminHeaders,
       payload: {
-        currentPassword: DEFAULT_ADMIN_PASSWORD,
+        currentPassword: TEST_ADMIN_PASS,
         newPassword: 'NewHospitalAdmin#2026',
       },
     });
@@ -145,6 +370,30 @@ test('RBAC: Admin login, Editor role grant, protected Glossary edits, and Contri
     assert.equal(updatedSettings.providers.gemini.hasServerKey, true);
     assert.match(updatedSettings.providers.gemini.maskedKey, /9999$/);
     assert.equal(updatedSettings.providers.claude.hasServerKey, true);
+
+    // Verify HTTP template download, export download, and multipart .xlsx import
+    const tplRes = await app.inject({ method: 'GET', url: '/api/glossary/template' });
+    assert.equal(tplRes.statusCode, 200);
+    assert.equal(tplRes.rawPayload.subarray(0, 2).toString('ascii'), 'PK');
+
+    const expRes = await app.inject({ method: 'GET', url: '/api/glossary/export' });
+    assert.equal(expRes.statusCode, 200);
+    assert.equal(expRes.rawPayload.subarray(0, 2).toString('ascii'), 'PK');
+
+    const mp = buildMultipartPayload(
+      'NCH-Mau-TuDien-YKhoa.xlsx',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      tplRes.rawPayload
+    );
+    const importRes = await app.inject({
+      method: 'POST',
+      url: '/api/glossary/import?categoryId=cat-picu-nicu&defaultLanguage=en',
+      headers: { ...adminHeaders, ...mp.headers },
+      payload: mp.payload,
+    });
+    assert.equal(importRes.statusCode, 200);
+    assert.equal(importRes.json().ok, true);
+    assert.equal(importRes.json().totalParsed, 4);
 
     // 2. Admin creates a doctor account as viewer first
     const createUserRes = await app.inject({
@@ -310,14 +559,8 @@ test('2-Tier API Key Pools: strict guest lock, hidden Admin keys for users, pers
   });
 
   try {
-    // 1. Admin logs in and adds TWO Admin Default Gemini keys
-    const adminLogin = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { username: DEFAULT_ADMIN_USERNAME, password: DEFAULT_ADMIN_PASSWORD },
-    });
-    assert.equal(adminLogin.statusCode, 200);
-    const adminHeaders = { authorization: `Bearer ${adminLogin.json().token}` };
+    // 1. Admin initializes and adds TWO Admin Default Gemini keys
+    const { headers: adminHeaders } = await bootstrapAdmin(app);
 
     const addAdmin1 = await app.inject({
       method: 'POST',
@@ -551,7 +794,7 @@ test('2-Tier API Key Pools: strict guest lock, hidden Admin keys for users, pers
   }
 });
 
-test('Third-Party API Gateway (KingOfAPI / OpenRouter): custom baseUrl, apiFormat, Gemini 4 Neon, Claude, and model discovery', async () => {
+test('Third-Party API Gateway RBAC: Admin-only configuration (403 for viewer/editor), while non-admins silently use Admin default pool', async () => {
   const http = await import('node:http');
   const receivedRequests: Array<{ url: string; auth: string; model?: string }> = [];
 
@@ -619,14 +862,9 @@ test('Third-Party API Gateway (KingOfAPI / OpenRouter): custom baseUrl, apiForma
     });
     assert.equal(guestDiscover.statusCode, 401);
 
-    const adminLogin = await app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { username: DEFAULT_ADMIN_USERNAME, password: DEFAULT_ADMIN_PASSWORD },
-    });
-    const adminHeaders = { authorization: `Bearer ${adminLogin.json().token}` };
+    const { headers: adminHeaders } = await bootstrapAdmin(app);
 
-    // 1. Live model discovery against the third-party gateway
+    // 1. Admin CAN call live model discovery against the third-party gateway
     const discoverRes = await app.inject({
       method: 'POST',
       url: '/api/api-keys/discover-models',
@@ -639,7 +877,7 @@ test('Third-Party API Gateway (KingOfAPI / OpenRouter): custom baseUrl, apiForma
     assert.ok(discoverJson.models.includes('gemini-4-neon'));
     assert.ok(discoverJson.models.includes('claude-sonnet-4-6'));
 
-    // 2. Add a third-party Gemini 4 Neon key under 'gemini' provider with custom Base URL
+    // 2. Admin CAN add third-party Gemini 4 Neon & Custom Claude keys in Admin pool
     const addGeminiProxy = await app.inject({
       method: 'POST',
       url: '/api/api-keys',
@@ -660,7 +898,6 @@ test('Third-Party API Gateway (KingOfAPI / OpenRouter): custom baseUrl, apiForma
     assert.equal(geminiProxyKey.baseUrl, gatewayBaseUrl);
     assert.equal(geminiProxyKey.apiFormat, 'auto');
 
-    // Test connection -> auto-routes third-party proxy via OpenAI /v1/chat/completions!
     const testGeminiProxy = await app.inject({
       method: 'POST',
       url: `/api/api-keys/${geminiProxyKey.id}/test`,
@@ -672,7 +909,6 @@ test('Third-Party API Gateway (KingOfAPI / OpenRouter): custom baseUrl, apiForma
     assert.equal(testGeminiJson.ok, true);
     assert.match(testGeminiJson.sampleReply, /gemini-4-neon/);
 
-    // 3. Add a third-party Claude key under 'custom' provider
     const addCustomClaude = await app.inject({
       method: 'POST',
       url: '/api/api-keys',
@@ -688,23 +924,168 @@ test('Third-Party API Gateway (KingOfAPI / OpenRouter): custom baseUrl, apiForma
       },
     });
     assert.equal(addCustomClaude.statusCode, 200);
-    const customClaudeKey = addCustomClaude.json();
-    assert.equal(customClaudeKey.apiFormat, 'openai');
+    assert.equal(addCustomClaude.json().apiFormat, 'openai');
 
-    // Translate medical text via the third-party custom gateway key
-    const translateRes = await app.inject({
-      method: 'POST',
-      url: '/api/translate/text',
+    // Admin sets default translation provider to custom gateway
+    const adminSetCustom = await app.inject({
+      method: 'PUT',
+      url: '/api/settings',
       headers: adminHeaders,
       payload: {
-        text: 'Tetralogy of Fallot',
-        sourceLang: 'en',
-        targetLang: 'vi',
-        provider: 'custom',
+        translationProvider: 'custom',
+        providerUpdates: {
+          custom: { baseUrl: gatewayBaseUrl, model: 'claude-sonnet-4-6' },
+        },
       },
     });
-    assert.equal(translateRes.statusCode, 200);
-    assert.match(translateRes.json().translatedText, /claude-sonnet-4-6/);
+    assert.equal(adminSetCustom.statusCode, 200);
+    assert.equal(adminSetCustom.json().providers.custom.baseUrl, gatewayBaseUrl);
+
+    // 3. Create both a Viewer and an Editor account
+    for (const acc of [
+      { username: 'bs.viewer', displayName: 'BS. Viewer', role: 'viewer', password: 'ViewerPass2026' },
+      { username: 'bs.editor', displayName: 'BS. Editor', role: 'editor', password: 'EditorPass2026' },
+    ]) {
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/admin/users',
+        headers: adminHeaders,
+        payload: acc,
+      });
+      assert.equal(created.statusCode, 200);
+
+      const login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: acc.username, password: acc.password },
+      });
+      assert.equal(login.statusCode, 200);
+      const userHeaders = { authorization: `Bearer ${login.json().token}` };
+
+      // 3a. Settings MUST hide Admin's third-party baseUrl and maskedKey from viewer/editor
+      const uSettings = await app.inject({ method: 'GET', url: '/api/settings', headers: userHeaders });
+      assert.equal(uSettings.statusCode, 200);
+      assert.equal(uSettings.json().providers.custom.baseUrl, undefined);
+      assert.equal(uSettings.json().providers.gemini.baseUrl, undefined);
+      assert.equal(uSettings.json().providers.custom.maskedKey, undefined);
+
+      // 3b. Adding provider: 'custom' -> 403
+      const blockCustom = await app.inject({
+        method: 'POST',
+        url: '/api/api-keys',
+        headers: userHeaders,
+        payload: {
+          scope: 'user',
+          provider: 'custom',
+          apiKey: 'sk-user-custom',
+          baseUrl: gatewayBaseUrl,
+        },
+      });
+      assert.equal(blockCustom.statusCode, 403, `${acc.role} must be blocked (403) from provider: custom`);
+
+      // 3c. Adding official provider with custom baseUrl -> 403
+      const blockBaseUrl = await app.inject({
+        method: 'POST',
+        url: '/api/api-keys',
+        headers: userHeaders,
+        payload: {
+          scope: 'user',
+          provider: 'gemini',
+          apiKey: 'sk-user-relay',
+          baseUrl: 'https://api.kingofapi.store',
+        },
+      });
+      assert.equal(blockBaseUrl.statusCode, 403, `${acc.role} must be blocked (403) from custom baseUrl`);
+
+      // 3d. Adding official provider with custom apiFormat -> 403
+      const blockApiFormat = await app.inject({
+        method: 'POST',
+        url: '/api/api-keys',
+        headers: userHeaders,
+        payload: {
+          scope: 'user',
+          provider: 'openai',
+          apiKey: 'sk-user-openai',
+          apiFormat: 'openai',
+        },
+      });
+      assert.equal(blockApiFormat.statusCode, 403, `${acc.role} must be blocked (403) from custom apiFormat`);
+
+      // 3e. Calling /api/api-keys/discover-models -> 403
+      const blockDiscover = await app.inject({
+        method: 'POST',
+        url: '/api/api-keys/discover-models',
+        headers: userHeaders,
+        payload: { baseUrl: gatewayBaseUrl, apiKey: 'sk-user-probe' },
+      });
+      assert.equal(blockDiscover.statusCode, 403, `${acc.role} must be blocked (403) from model discovery`);
+
+      // 3f. Calling /api/settings/test-provider with custom / baseUrl / apiFormat -> 403
+      const blockTestCustom = await app.inject({
+        method: 'POST',
+        url: '/api/settings/test-provider',
+        headers: userHeaders,
+        payload: { provider: 'custom', apiKey: 'sk-test', baseUrl: gatewayBaseUrl },
+      });
+      assert.equal(blockTestCustom.statusCode, 403);
+
+      // 3g. Calling PUT /api/settings with providerUpdates.custom or baseUrl -> 403
+      const blockSettingsBaseUrl = await app.inject({
+        method: 'PUT',
+        url: '/api/settings',
+        headers: userHeaders,
+        payload: { providerUpdates: { gemini: { baseUrl: gatewayBaseUrl } } },
+      });
+      assert.equal(blockSettingsBaseUrl.statusCode, 403);
+
+      // 3h. Viewer/Editor CAN add their own official provider key (no baseUrl / default apiFormat)
+      const addOfficialOk = await app.inject({
+        method: 'POST',
+        url: '/api/api-keys',
+        headers: userHeaders,
+        payload: {
+          scope: 'user',
+          provider: 'openai',
+          label: `${acc.username} OpenAI Official`,
+          apiKey: 'sk-official-user-key-1234',
+        },
+      });
+      assert.equal(addOfficialOk.statusCode, 200);
+      const userKeyId = addOfficialOk.json().id as string;
+
+      // 3i. PATCHing their own key to inject baseUrl or custom apiFormat -> 403
+      const blockPatchBase = await app.inject({
+        method: 'PATCH',
+        url: `/api/api-keys/${userKeyId}`,
+        headers: userHeaders,
+        payload: { baseUrl: gatewayBaseUrl },
+      });
+      assert.equal(blockPatchBase.statusCode, 403);
+
+      const blockPatchFormat = await app.inject({
+        method: 'PATCH',
+        url: `/api/api-keys/${userKeyId}`,
+        headers: userHeaders,
+        payload: { apiFormat: 'anthropic' },
+      });
+      assert.equal(blockPatchFormat.statusCode, 403);
+
+      // 3j. Viewer/Editor CAN still silently use Admin's third-party gateway for translation!
+      const translateAsUser = await app.inject({
+        method: 'POST',
+        url: '/api/translate/text',
+        headers: userHeaders,
+        payload: {
+          text: 'Tetralogy of Fallot',
+          sourceLang: 'en',
+          targetLang: 'vi',
+        },
+      });
+      assert.equal(translateAsUser.statusCode, 200);
+      assert.equal(translateAsUser.json().keySource, 'admin');
+      assert.match(translateAsUser.json().translatedText, /claude-sonnet-4-6/);
+    }
+
     assert.ok(receivedRequests.some((r) => r.model === 'gemini-4-neon'));
     assert.ok(receivedRequests.some((r) => r.model === 'claude-sonnet-4-6'));
   } finally {

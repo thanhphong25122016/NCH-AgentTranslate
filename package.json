@@ -1,6 +1,6 @@
 {
   "name": "nch-agent-translate",
-  "version": "1.0.0",
+  "version": "1.5.0",
   "private": true,
   "description": "NCH-AgentTranslate — Hệ thống Phiên dịch Y tế Thời gian thực Đa nền tảng (Server-First + Web/PWA + Desktop + Mobile)",
   "workspaces": [

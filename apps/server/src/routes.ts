@@ -2,8 +2,10 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   AI_PROVIDER_CATALOG,
   classifyFailoverError,
+  hasThirdPartyGatewayConfig,
   LANGUAGES,
   matchGlossaryTerms,
+  MAX_GLOSSARY_FILE_BYTES,
   type AIProviderId,
   type ApiFormat,
   type ApiKeyScope,
@@ -94,7 +96,7 @@ export function registerApiRoutes(
   app.get('/api/health', async () => ({
     status: 'ok',
     service: 'NCH-AgentTranslate',
-    version: '1.4.2',
+    version: '1.5.0',
     timestamp: new Date().toISOString(),
     activeRooms: roomManager.listActiveRooms().length,
   }));
@@ -111,11 +113,49 @@ export function registerApiRoutes(
     return {
       authenticated: Boolean(user),
       user,
+      needsAdminSetup: db.needsAdminSetup(),
       defaultAdminActive: db.hasDefaultAdminPendingPasswordChange(),
     };
   });
 
+  app.post('/api/auth/setup-admin', async (req, reply) => {
+    if (!db.needsAdminSetup()) {
+      return reply.code(409).send({
+        error: 'Hệ thống đã hoàn tất khởi tạo Quản trị viên. Vui lòng đăng nhập bình thường.',
+      });
+    }
+    const body = (req.body ?? {}) as {
+      username?: string;
+      displayName?: string;
+      department?: string;
+      password?: string;
+    };
+    if (!body.username?.trim() || !body.password) {
+      return reply.code(400).send({
+        error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu mạnh cho tài khoản Quản trị.',
+      });
+    }
+    try {
+      return db.setupInitialAdmin({
+        username: body.username,
+        displayName: body.displayName,
+        department: body.department,
+        password: body.password,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Không khởi tạo được tài khoản Quản trị.';
+      const status = msg.includes('hoàn tất khởi tạo') ? 409 : 400;
+      return reply.code(status).send({ error: msg });
+    }
+  });
+
   app.post('/api/auth/login', async (req, reply) => {
+    if (db.needsAdminSetup()) {
+      return reply.code(409).send({
+        error:
+          'Hệ thống chưa được khởi tạo tài khoản Quản trị viên. Hãy hoàn tất bước Khởi tạo Quản trị lần đầu.',
+      });
+    }
     const body = (req.body ?? {}) as { username?: string; password?: string };
     if (!body.username?.trim() || !body.password) {
       return reply.code(400).send({ error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.' });
@@ -246,10 +286,22 @@ export function registerApiRoutes(
       body.providerUpdates &&
         Object.values(body.providerUpdates).some((u) => u && 'apiKey' in u)
     );
+    const modifiesThirdPartySettings = Boolean(
+      body.providerUpdates &&
+        (Boolean(body.providerUpdates.custom) ||
+          Object.values(body.providerUpdates).some(
+            (u) => u && typeof u.baseUrl === 'string' && u.baseUrl.trim().length > 0
+          ))
+    );
 
     if (modifiesServerApiKey && user.role !== 'admin') {
       return reply.code(403).send({
         error: 'Chỉ Quản trị viên mới được phép thay đổi API Quản trị mặc định.',
+      });
+    }
+    if (modifiesThirdPartySettings && user.role !== 'admin') {
+      return reply.code(403).send({
+        error: 'Chỉ Quản trị viên cao nhất (admin) mới được phép cấu hình cổng API bên thứ 3 hoặc Base URL tùy chỉnh.',
       });
     }
     return db.updateSettings(body, user);
@@ -285,6 +337,19 @@ export function registerApiRoutes(
     if (!body.provider || !AI_PROVIDER_CATALOG[body.provider]) {
       return reply.code(400).send({ error: 'Nhà cung cấp AI không hợp lệ.' });
     }
+    if (
+      user.role !== 'admin' &&
+      hasThirdPartyGatewayConfig({
+        provider: body.provider,
+        baseUrl: body.baseUrl,
+        apiFormat: body.apiFormat,
+      })
+    ) {
+      return reply.code(403).send({
+        error:
+          'Chỉ Quản trị viên cao nhất (admin) mới được phép cấu hình cổng API bên thứ 3 (nhà cung cấp custom, Base URL hoặc định dạng giao thức apiFormat).',
+      });
+    }
     if (!body.apiKey?.trim() && body.provider !== 'custom') {
       return reply.code(400).send({ error: 'Vui lòng dán API Key hợp lệ.' });
     }
@@ -297,8 +362,8 @@ export function registerApiRoutes(
         label: body.label,
         apiKey: body.apiKey ?? '',
         model: body.model,
-        baseUrl: body.baseUrl,
-        apiFormat: body.apiFormat,
+        baseUrl: user.role === 'admin' ? body.baseUrl : undefined,
+        apiFormat: user.role === 'admin' ? body.apiFormat : 'auto',
       });
     } catch (err) {
       return reply.code(400).send({
@@ -310,6 +375,15 @@ export function registerApiRoutes(
   app.post('/api/api-keys/discover-models', async (req, reply) => {
     const user = requireAuthenticatedUser(req, reply, db);
     if (!user) return;
+    if (user.role !== 'admin') {
+      return reply.code(403).send({
+        ok: false,
+        models: [],
+        endpoint: '',
+        error:
+          'Chỉ Quản trị viên cao nhất (admin) mới được phép quét danh sách Model từ cổng API bên ngoài.',
+      });
+    }
     const body = (req.body ?? {}) as {
       baseUrl?: string;
       apiKey?: string;
@@ -376,6 +450,15 @@ export function registerApiRoutes(
       priority?: number;
       resetStatus?: boolean;
     };
+    if (
+      user.role !== 'admin' &&
+      hasThirdPartyGatewayConfig({ baseUrl: body.baseUrl, apiFormat: body.apiFormat })
+    ) {
+      return reply.code(403).send({
+        error:
+          'Chỉ Quản trị viên cao nhất (admin) mới được phép cấu hình Base URL hoặc định dạng giao thức apiFormat của cổng bên thứ 3.',
+      });
+    }
     try {
       const updated = db.updateApiKey(id, user, body);
       if (!updated) return reply.code(404).send({ error: 'Không tìm thấy API Key.' });
@@ -449,6 +532,21 @@ export function registerApiRoutes(
     if (!body.provider || !AI_PROVIDER_CATALOG[body.provider]) {
       return reply.code(400).send({ ok: false, message: 'Nhà cung cấp AI không hợp lệ.' });
     }
+    if (
+      user.role !== 'admin' &&
+      hasThirdPartyGatewayConfig({
+        provider: body.provider,
+        baseUrl: body.baseUrl,
+        apiFormat: body.apiFormat,
+      })
+    ) {
+      return reply.code(403).send({
+        ok: false,
+        latencyMs: 0,
+        message:
+          'Chỉ Quản trị viên cao nhất (admin) mới được phép kiểm tra hoặc cấu hình cổng API bên thứ 3.',
+      });
+    }
 
     // If user typed a raw draft key to verify before saving, test that draft directly
     if (body.apiKey?.trim()) {
@@ -457,15 +555,18 @@ export function registerApiRoutes(
         provider: body.provider,
         apiKey: body.apiKey.trim(),
         model: body.model?.trim() || settings.providers[body.provider].model,
-        baseUrl: body.baseUrl?.trim() || settings.providers[body.provider].baseUrl,
-        apiFormat: body.apiFormat,
+        baseUrl:
+          user.role === 'admin'
+            ? body.baseUrl?.trim() || settings.providers[body.provider].baseUrl
+            : undefined,
+        apiFormat: user.role === 'admin' ? body.apiFormat : 'auto',
       });
     }
 
     const candidates = db.getDecryptedKeyCandidates(body.provider, user, {
       model: body.model,
-      baseUrl: body.baseUrl,
-      apiFormat: body.apiFormat,
+      baseUrl: user.role === 'admin' ? body.baseUrl : undefined,
+      apiFormat: user.role === 'admin' ? body.apiFormat : undefined,
     });
     if (candidates.length === 0) {
       return {
@@ -527,8 +628,20 @@ export function registerApiRoutes(
       return reply.code(400).send({ error: 'Vui lòng nhập nội dung cần dịch.' });
     }
     const settings = db.getPublicSettings(user);
-    const provider = body.provider || settings.translationProvider;
-    const candidates: ProviderAuth[] = db.getDecryptedKeyCandidates(provider, user).map((c) => ({
+    let provider = body.provider || settings.translationProvider;
+    let rawCandidates = db.getDecryptedKeyCandidates(provider, user);
+    // Allow logged-in users (including viewer/editor) to silently fall back to Admin's configured default pool
+    // (even when Admin configured a third-party gateway under 'custom') when the selected provider has no key.
+    if (rawCandidates.length === 0 && !body.provider) {
+      const overview = db.listApiKeysForUser(user);
+      const fallbackOrder: AIProviderId[] = ['custom', 'gemini', 'claude', 'openai', 'grok'];
+      const available = fallbackOrder.find((p) => overview.effectiveSourceByProvider[p] !== 'none');
+      if (available) {
+        provider = available;
+        rawCandidates = db.getDecryptedKeyCandidates(provider, user);
+      }
+    }
+    const candidates: ProviderAuth[] = rawCandidates.map((c) => ({
       provider: c.provider,
       apiKey: c.apiKey,
       model: c.model,
@@ -694,7 +807,7 @@ export function registerApiRoutes(
   });
 
   app.get('/api/glossary/template', async (_req, reply) => {
-    const buffer = buildGlossaryTemplateBuffer();
+    const buffer = await buildGlossaryTemplateBuffer();
     reply.header(
       'Content-Type',
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -709,7 +822,7 @@ export function registerApiRoutes(
       categoryId: q.categoryId || undefined,
       language: q.language || undefined,
     });
-    const buffer = buildGlossaryExcelBuffer(terms);
+    const buffer = await buildGlossaryExcelBuffer(terms);
     reply.header(
       'Content-Type',
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -732,13 +845,38 @@ export function registerApiRoutes(
       return reply.code(400).send({ error: 'Chưa có chuyên khoa đích để nhập từ điển.' });
     }
 
-    const file = await req.file();
+    const file = await req.file({ limits: { fileSize: MAX_GLOSSARY_FILE_BYTES, files: 1 } });
     if (!file) {
       return reply.code(400).send({ error: 'Vui lòng chọn file Excel (.xlsx) hoặc CSV (.csv).' });
     }
 
-    const buffer = await file.toBuffer();
-    const parsed = parseGlossarySpreadsheet(buffer, q.defaultLanguage || 'en');
+    let buffer: Buffer;
+    try {
+      buffer = await file.toBuffer();
+    } catch {
+      return reply.code(413).send({
+        error: `File từ điển vượt quá giới hạn dung lượng an toàn (tối đa ${Math.round(
+          MAX_GLOSSARY_FILE_BYTES / (1024 * 1024)
+        )} MB).`,
+      });
+    }
+    if (file.file.truncated || buffer.length > MAX_GLOSSARY_FILE_BYTES) {
+      return reply.code(413).send({
+        error: `File từ điển vượt quá giới hạn dung lượng an toàn (tối đa ${Math.round(
+          MAX_GLOSSARY_FILE_BYTES / (1024 * 1024)
+        )} MB).`,
+      });
+    }
+
+    let parsed;
+    try {
+      parsed = await parseGlossarySpreadsheet(buffer, q.defaultLanguage || 'en', file.filename);
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : 'File từ điển không hợp lệ hoặc không an toàn.',
+      });
+    }
+
     if (parsed.length === 0) {
       return reply.code(400).send({
         error:
@@ -854,8 +992,18 @@ export function registerApiRoutes(
 
     const body = (req.body ?? {}) as { provider?: AIProviderId };
     const settings = db.getPublicSettings(user);
-    const provider = body.provider || settings.summaryProvider || settings.translationProvider;
-    const candidates: ProviderAuth[] = db.getDecryptedKeyCandidates(provider, user).map((c) => ({
+    let provider = body.provider || settings.summaryProvider || settings.translationProvider;
+    let rawCandidates = db.getDecryptedKeyCandidates(provider, user);
+    if (rawCandidates.length === 0 && !body.provider) {
+      const overview = db.listApiKeysForUser(user);
+      const fallbackOrder: AIProviderId[] = ['custom', 'gemini', 'claude', 'openai', 'grok'];
+      const available = fallbackOrder.find((p) => overview.effectiveSourceByProvider[p] !== 'none');
+      if (available) {
+        provider = available;
+        rawCandidates = db.getDecryptedKeyCandidates(provider, user);
+      }
+    }
+    const candidates: ProviderAuth[] = rawCandidates.map((c) => ({
       provider: c.provider,
       apiKey: c.apiKey,
       model: c.model,

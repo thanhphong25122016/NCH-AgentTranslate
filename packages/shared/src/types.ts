@@ -447,6 +447,7 @@ export interface AuthSessionResponse {
 export interface AuthStatusResponse {
   authenticated: boolean;
   user: UserAccount | null;
+  needsAdminSetup: boolean;
   defaultAdminActive: boolean;
 }
 

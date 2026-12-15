@@ -507,7 +507,7 @@ export function attachWebSocketHandler(
           translationProvider,
           enableTts: msg.enableTts,
           glossaryTerms,
-          clientBaseUrl: msg.clientBaseUrl,
+          clientBaseUrl: user.role === 'admin' ? msg.clientBaseUrl : undefined,
           clientModel: msg.clientModel,
           sequence: 0,
           liveBridge: null,

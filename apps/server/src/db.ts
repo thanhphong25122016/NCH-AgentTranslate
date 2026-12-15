@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
   AI_PROVIDER_CATALOG,
+  hasThirdPartyGatewayConfig,
   normalizeClaudeModel,
   normalizeGeminiModel,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
+  validatePasswordPolicy,
   type AIProviderId,
   type ApiFormat,
   type ApiKeyHealthStatus,
@@ -39,7 +41,6 @@ import {
 } from './crypto.js';
 
 export const DEFAULT_ADMIN_USERNAME = 'admin';
-export const DEFAULT_ADMIN_PASSWORD = 'Admin@NCH2026';
 
 export interface DecryptedKeyCandidate {
   id: string;
@@ -328,29 +329,40 @@ export class TranslateDatabase {
   private seedDefaults(): void {
     const now = new Date().toISOString();
 
-    // Seed initial Admin account on fresh install
+    // Seed initial Admin account ONLY when explicitly configured via NCH_ADMIN_PASSWORD.
+    // Otherwise, the system starts in secure First-Run Admin Setup mode with no hardcoded default password.
     const userCount = this.db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number };
     if (userCount.c === 0) {
-      const adminUsername = (process.env.NCH_ADMIN_USERNAME || DEFAULT_ADMIN_USERNAME).trim();
       const envPass = process.env.NCH_ADMIN_PASSWORD?.trim();
-      const initialPassword = envPass || DEFAULT_ADMIN_PASSWORD;
-      const mustChange = envPass ? 0 : 1;
+      if (envPass) {
+        const adminUsername = (process.env.NCH_ADMIN_USERNAME || DEFAULT_ADMIN_USERNAME)
+          .trim()
+          .toLowerCase();
+        if (!/^[a-z0-9._-]{3,32}$/.test(adminUsername)) {
+          throw new Error(
+            'Biến môi trường NCH_ADMIN_USERNAME không hợp lệ (chỉ gồm chữ thường, số, ., _, -, dài 3–32 ký tự).'
+          );
+        }
+        const pwCheck = validatePasswordPolicy(envPass, { role: 'admin', username: adminUsername });
+        if (!pwCheck.ok) {
+          throw new Error(`Biến môi trường NCH_ADMIN_PASSWORD không đạt yêu cầu bảo mật: ${pwCheck.error}`);
+        }
 
-      this.db
-        .prepare(
-          `INSERT INTO users
-           (id, username, display_name, department, role, password_hash, is_active, must_change_password, created_at)
-           VALUES (?, ?, ?, ?, 'admin', ?, 1, ?, ?)`
-        )
-        .run(
-          crypto.randomUUID(),
-          adminUsername,
-          'Quản trị viên Hệ thống',
-          'Ban Quản trị NCH',
-          hashPassword(initialPassword),
-          mustChange,
-          now
-        );
+        this.db
+          .prepare(
+            `INSERT INTO users
+             (id, username, display_name, department, role, password_hash, is_active, must_change_password, created_at)
+             VALUES (?, ?, ?, ?, 'admin', ?, 1, 0, ?)`
+          )
+          .run(
+            crypto.randomUUID(),
+            adminUsername,
+            'Quản trị viên Hệ thống',
+            'Ban Quản trị NCH',
+            hashPassword(envPass),
+            now
+          );
+      }
     }
 
     const catCount = this.db.prepare('SELECT COUNT(*) as c FROM glossary_categories').get() as {
@@ -436,16 +448,87 @@ export class TranslateDatabase {
 
   // ===================== AUTH & USER RBAC =====================
 
+  needsAdminSetup(): boolean {
+    const row = this.db
+      .prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin'")
+      .get() as { c: number };
+    return Number(row.c) === 0;
+  }
+
   hasDefaultAdminPendingPasswordChange(): boolean {
     const row = this.db
       .prepare(
-        `SELECT must_change_password FROM users
-         WHERE lower(username) = lower(?) AND role = 'admin' AND is_active = 1`
+        `SELECT COUNT(*) as c FROM users
+         WHERE role = 'admin' AND is_active = 1 AND must_change_password = 1`
       )
-      .get(process.env.NCH_ADMIN_USERNAME || DEFAULT_ADMIN_USERNAME) as
-      | { must_change_password: number }
-      | undefined;
-    return Boolean(row?.must_change_password);
+      .get() as { c: number };
+    return Number(row.c) > 0;
+  }
+
+  setupInitialAdmin(input: {
+    username: string;
+    displayName?: string;
+    department?: string;
+    password: string;
+  }): AuthSessionResponse {
+    const username = input.username.trim().toLowerCase();
+    if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
+      throw new Error('Tên đăng nhập chỉ gồm chữ thường, số, dấu chấm/gạch ngang (3–32 ký tự).');
+    }
+    const pwCheck = validatePasswordPolicy(input.password, { role: 'admin', username });
+    if (!pwCheck.ok) {
+      throw new Error(pwCheck.error);
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.needsAdminSetup()) {
+        throw new Error('Hệ thống đã hoàn tất khởi tạo Quản trị viên. Vui lòng đăng nhập bình thường.');
+      }
+
+      const id = crypto.randomUUID();
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+      const token = generateSessionToken();
+
+      this.db
+        .prepare(
+          `INSERT INTO users
+           (id, username, display_name, department, role, password_hash, is_active, must_change_password, created_at, last_login_at)
+           VALUES (?, ?, ?, ?, 'admin', ?, 1, 0, ?, ?)`
+        )
+        .run(
+          id,
+          username,
+          input.displayName?.trim() || 'Quản trị viên Hệ thống',
+          input.department?.trim() || 'Ban Quản trị NCH',
+          hashPassword(input.password.trim()),
+          nowIso,
+          nowIso
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO auth_sessions (token, user_id, created_at, expires_at)
+           VALUES (?, ?, ?, ?)`
+        )
+        .run(token, id, nowIso, expires.toISOString());
+
+      const created = this.db
+        .prepare('SELECT * FROM users WHERE id = ?')
+        .get(id) as unknown as DbUserRow;
+
+      this.db.exec('COMMIT');
+      return {
+        token,
+        user: mapUserRow(created),
+        expiresAt: expires.toISOString(),
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   authenticateUser(username: string, password: string): AuthSessionResponse | null {
@@ -520,8 +603,12 @@ export class TranslateDatabase {
     if (!verifyPassword(currentPassword, row.password_hash)) {
       return { ok: false, error: 'Mật khẩu hiện tại không chính xác.' };
     }
-    if (newPassword.trim().length < 6) {
-      return { ok: false, error: 'Mật khẩu mới cần tối thiểu 6 ký tự.' };
+    const pwCheck = validatePasswordPolicy(newPassword, {
+      role: row.role,
+      username: row.username,
+    });
+    if (!pwCheck.ok) {
+      return { ok: false, error: pwCheck.error };
     }
     this.db
       .prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?')
@@ -554,8 +641,12 @@ export class TranslateDatabase {
     if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
       throw new Error('Tên đăng nhập chỉ gồm chữ thường, số, dấu chấm/gạch ngang (3–32 ký tự).');
     }
-    if (input.password.trim().length < 6) {
-      throw new Error('Mật khẩu cần tối thiểu 6 ký tự.');
+    const pwCheck = validatePasswordPolicy(input.password, {
+      role: input.role,
+      username,
+    });
+    if (!pwCheck.ok) {
+      throw new Error(pwCheck.error);
     }
 
     const exists = this.db
@@ -622,8 +713,12 @@ export class TranslateDatabase {
     let shouldRevoke = !nextActive;
 
     if (patch.newPassword?.trim()) {
-      if (patch.newPassword.trim().length < 6) {
-        throw new Error('Mật khẩu đặt lại cần tối thiểu 6 ký tự.');
+      const pwCheck = validatePasswordPolicy(patch.newPassword, {
+        role: nextRole,
+        username: existing.username,
+      });
+      if (!pwCheck.ok) {
+        throw new Error(pwCheck.error);
       }
       nextPasswordHash = hashPassword(patch.newPassword.trim());
       shouldRevoke = true;
@@ -934,6 +1029,18 @@ export class TranslateDatabase {
       .get(id) as unknown as DbApiKeyRow | undefined;
     if (!existing) return null;
     this.assertKeyOwnership(existing, actor);
+    if (
+      actor.role !== 'admin' &&
+      hasThirdPartyGatewayConfig({
+        provider: existing.provider as AIProviderId,
+        baseUrl: patch.baseUrl,
+        apiFormat: patch.apiFormat,
+      })
+    ) {
+      throw new Error(
+        'Chỉ Quản trị viên cao nhất (admin) mới được phép cấu hình cổng API bên thứ 3 (Base URL hoặc apiFormat).'
+      );
+    }
 
     const nextLabel = patch.label?.trim() || existing.label;
     const nextEnabled =
@@ -1056,6 +1163,10 @@ export class TranslateDatabase {
     if (!user) return [];
     this.resetExpiredCooldowns();
 
+    const isAdmin = user.role === 'admin';
+    const safeBaseUrlOverride = isAdmin ? overrides?.baseUrl?.trim() : undefined;
+    const safeApiFormatOverride = isAdmin ? overrides?.apiFormat : undefined;
+
     const doc = this.loadSettingsDoc();
     const pDoc = doc.providers[provider];
 
@@ -1086,7 +1197,11 @@ export class TranslateDatabase {
       }
       if (!apiKey && provider !== 'custom') return null;
 
-      const effectiveBaseUrl = overrides?.baseUrl?.trim() || row.base_url || pDoc.baseUrl;
+      // Non-admin user keys must never inject custom gateways; Admin pool keys keep their configured gateway silently.
+      const effectiveBaseUrl =
+        row.scope === 'admin'
+          ? safeBaseUrlOverride || row.base_url || pDoc.baseUrl
+          : safeBaseUrlOverride || (isAdmin ? row.base_url || pDoc.baseUrl : undefined);
       const rawModel = overrides?.model?.trim() || row.model || pDoc.model;
       const effectiveModel =
         !effectiveBaseUrl && provider === 'gemini'
@@ -1105,7 +1220,10 @@ export class TranslateDatabase {
         liveModel: pDoc.liveModel,
         sttModel: pDoc.sttModel,
         baseUrl: effectiveBaseUrl,
-        apiFormat: overrides?.apiFormat || (row.api_format as ApiFormat) || 'auto',
+        apiFormat:
+          row.scope === 'admin'
+            ? safeApiFormatOverride || (row.api_format as ApiFormat) || 'auto'
+            : safeApiFormatOverride || (isAdmin ? ((row.api_format as ApiFormat) || 'auto') : 'auto'),
         status: row.status as ApiKeyHealthStatus,
         inCooldown: row.status === 'cooldown',
       };
@@ -1142,8 +1260,8 @@ export class TranslateDatabase {
           provider: 'custom',
           apiKey: '',
           model: overrides?.model?.trim() || pDoc.model,
-          baseUrl: overrides?.baseUrl?.trim() || pDoc.baseUrl,
-          apiFormat: overrides?.apiFormat || 'auto',
+          baseUrl: safeBaseUrlOverride || pDoc.baseUrl,
+          apiFormat: safeApiFormatOverride || 'auto',
           status: 'active',
           inCooldown: false,
         },
@@ -1247,7 +1365,8 @@ export class TranslateDatabase {
         model: p.model,
         liveModel: p.liveModel,
         sttModel: p.sttModel,
-        baseUrl: p.baseUrl,
+        // Only Admins may view third-party gateway Base URLs
+        baseUrl: isAdmin ? p.baseUrl : undefined,
       };
     }
 

@@ -7,15 +7,23 @@ import {
   buildOpenAIChatUrl,
   buildVerbatimTranscriptionPrompt,
   classifyFailoverError,
+  hasThirdPartyGatewayConfig,
   isGemini4TextModel,
   LANGUAGES,
   matchGlossaryTerms,
+  MAX_GLOSSARY_ABBR_LENGTH,
+  MAX_GLOSSARY_CELL_LENGTH,
+  MAX_GLOSSARY_FILE_BYTES,
+  MAX_GLOSSARY_ROWS,
+  neutralizeSpreadsheetFormula,
   normalizeClaudeModel,
   normalizeGeminiModel,
   resolveEffectiveApiFormat,
+  sanitizeImportedSpreadsheetCell,
   sanitizeVerbatimTranscript,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
+  validatePasswordPolicy,
   type AIProviderId,
   type ApiFormat,
   type ApiKeyHealthStatus,
@@ -44,8 +52,6 @@ import {
 import { isNativeNoCorsShell, smartFetch, type SmartFetchResponse } from './nativeHttp';
 
 const STORAGE_PREFIX = 'nch_standalone_v1_';
-const DEFAULT_ADMIN_USER = 'admin';
-const DEFAULT_ADMIN_PASS = 'Admin@NCH2026';
 
 interface StoredLocalUser extends UserAccount {
   passwordHash: string;
@@ -195,23 +201,8 @@ async function ensureSeeded(): Promise<void> {
   seeded = true;
   const now = new Date().toISOString();
 
-  const users = readJson<StoredLocalUser[]>('users', []);
-  if (users.length === 0) {
-    const adminPassHash = await hashLocalPassword(DEFAULT_ADMIN_PASS);
-    writeJson<StoredLocalUser[]>('users', [
-      {
-        id: uid(),
-        username: DEFAULT_ADMIN_USER,
-        displayName: 'Quản trị viên Hệ thống',
-        department: 'Ban Quản trị NCH',
-        role: 'admin',
-        isActive: true,
-        mustChangePassword: true,
-        createdAt: now,
-        passwordHash: adminPassHash,
-      },
-    ]);
-  }
+  // Do NOT seed any hardcoded default admin password; fresh installations use First-Run Admin Setup.
+  // Existing users in localStorage from prior versions are preserved untouched.
 
   const cats = readJson<GlossaryCategory[]>('categories', []);
   if (cats.length === 0) {
@@ -486,6 +477,10 @@ export async function resolveStandaloneKeyCandidates(
   const user = await standaloneStore.getUserByToken(token);
   if (!user) return [];
 
+  const isAdmin = user.role === 'admin';
+  const safeBaseUrlOverride = isAdmin ? overrides?.baseUrl?.trim() : undefined;
+  const safeApiFormatOverride = isAdmin ? overrides?.apiFormat : undefined;
+
   const doc = getSettingsDoc();
   const pDoc = doc.providers[provider];
   const allKeys = readLocalApiKeysWithCooldownReset();
@@ -503,7 +498,10 @@ export async function resolveStandaloneKeyCandidates(
   const toCreds = (k: StoredLocalApiKey): DirectProviderCreds | null => {
     const apiKey = deobfuscateLocalSecret(k.secret);
     if (!apiKey && provider !== 'custom') return null;
-    const effectiveBaseUrl = overrides?.baseUrl?.trim() || k.baseUrl || pDoc.baseUrl;
+    const effectiveBaseUrl =
+      k.scope === 'admin'
+        ? safeBaseUrlOverride || k.baseUrl || pDoc.baseUrl
+        : safeBaseUrlOverride || (isAdmin ? k.baseUrl || pDoc.baseUrl : undefined);
     const rawModel = overrides?.model?.trim() || k.model || pDoc.model;
     const model =
       !effectiveBaseUrl && provider === 'gemini'
@@ -517,7 +515,10 @@ export async function resolveStandaloneKeyCandidates(
       model,
       liveModel: pDoc.liveModel,
       baseUrl: effectiveBaseUrl,
-      apiFormat: overrides?.apiFormat || k.apiFormat || 'auto',
+      apiFormat:
+        k.scope === 'admin'
+          ? safeApiFormatOverride || k.apiFormat || 'auto'
+          : safeApiFormatOverride || (isAdmin ? k.apiFormat || 'auto' : 'auto'),
       keyId: k.id,
       keyScope: k.scope,
       keyLabel: k.label,
@@ -543,8 +544,8 @@ export async function resolveStandaloneKeyCandidates(
         provider: 'custom',
         apiKey: '',
         model: overrides?.model?.trim() || pDoc.model,
-        baseUrl: overrides?.baseUrl?.trim() || pDoc.baseUrl,
-        apiFormat: overrides?.apiFormat || 'auto',
+        baseUrl: safeBaseUrlOverride || pDoc.baseUrl,
+        apiFormat: safeApiFormatOverride || 'auto',
         keyScope: 'admin',
         keyLabel: 'Máy chủ AI nội bộ (Custom)',
       },
@@ -620,7 +621,7 @@ function wrapDirectFetchError(err: unknown, url: string, customBaseUrl?: string)
     customBaseUrl?.trim()
   ) {
     return new Error(
-      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.4.2 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
+      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.5.0 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
     );
   }
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {
@@ -1237,8 +1238,9 @@ function triggerDownload(filename: string, content: string | Blob, mime: string)
 }
 
 function escapeCsv(val: string): string {
-  if (/[",\n]/.test(val)) return `"${val.replace(/"/g, '""')}"`;
-  return val;
+  const safe = neutralizeSpreadsheetFormula(val);
+  if (/[",\r\n]/.test(safe)) return `"${safe.replace(/"/g, '""')}"`;
+  return safe;
 }
 
 function parseCsvRows(text: string, defaultLang: ForeignLanguageCode): Array<{
@@ -1248,8 +1250,16 @@ function parseCsvRows(text: string, defaultLang: ForeignLanguageCode): Array<{
   abbreviation?: string;
   notes?: string;
 }> {
+  if (text.includes('\0')) {
+    throw new Error('File tải lên không phải định dạng CSV văn bản UTF-8 hợp lệ.');
+  }
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim());
   if (lines.length < 2) return [];
+  if (lines.length - 1 > MAX_GLOSSARY_ROWS) {
+    throw new Error(
+      `File vượt quá giới hạn tối đa ${MAX_GLOSSARY_ROWS} dòng thuật ngữ mỗi lần nhập. Vui lòng chia nhỏ file.`
+    );
+  }
   const parseLine = (line: string): string[] => {
     const out: string[] = [];
     let cur = '';
@@ -1306,15 +1316,30 @@ function parseCsvRows(text: string, defaultLang: ForeignLanguageCode): Array<{
 
   for (let i = 1; i < lines.length; i++) {
     const cols = parseLine(lines[i]);
-    const src = (iSrc >= 0 ? cols[iSrc] : cols[1] ?? '').trim();
-    const vi = (iVi >= 0 ? cols[iVi] : cols[2] ?? '').trim();
+    const src = sanitizeImportedSpreadsheetCell(
+      iSrc >= 0 ? cols[iSrc] ?? '' : cols[1] ?? '',
+      MAX_GLOSSARY_CELL_LENGTH
+    );
+    const vi = sanitizeImportedSpreadsheetCell(
+      iVi >= 0 ? cols[iVi] ?? '' : cols[2] ?? '',
+      MAX_GLOSSARY_CELL_LENGTH
+    );
     if (!src || !vi) continue;
+    const rawLang = iLang >= 0 ? sanitizeImportedSpreadsheetCell(cols[iLang] ?? '', 64) : '';
+    const abbr = sanitizeImportedSpreadsheetCell(
+      iAbbr >= 0 ? cols[iAbbr] ?? '' : cols[3] ?? '',
+      MAX_GLOSSARY_ABBR_LENGTH
+    );
+    const notes = sanitizeImportedSpreadsheetCell(
+      iNotes >= 0 ? cols[iNotes] ?? '' : cols[4] ?? '',
+      MAX_GLOSSARY_CELL_LENGTH
+    );
     rows.push({
-      language: iLang >= 0 ? normLang(cols[iLang] ?? '') : defaultLang,
+      language: rawLang ? normLang(rawLang) : defaultLang,
       sourceTerm: src,
       vietnameseTerm: vi,
-      abbreviation: (iAbbr >= 0 ? cols[iAbbr] : cols[3] ?? '').trim() || undefined,
-      notes: (iNotes >= 0 ? cols[iNotes] : cols[4] ?? '').trim() || undefined,
+      abbreviation: abbr || undefined,
+      notes: notes || undefined,
     });
   }
   return rows;
@@ -1347,17 +1372,74 @@ export const standaloneStore = {
     await ensureSeeded();
     const user = await this.getUserByToken(token);
     const users = readJson<StoredLocalUser[]>('users', []);
-    const defaultAdmin = users.find((u) => u.username === DEFAULT_ADMIN_USER && u.isActive);
+    const hasAdmin = users.some((u) => u.role === 'admin');
+    const pendingChange = users.some(
+      (u) => u.role === 'admin' && u.isActive && Boolean(u.mustChangePassword)
+    );
     return {
       authenticated: Boolean(user),
       user,
-      defaultAdminActive: Boolean(defaultAdmin?.mustChangePassword),
+      needsAdminSetup: !hasAdmin,
+      defaultAdminActive: pendingChange,
     };
+  },
+
+  async setupInitialAdmin(payload: {
+    username: string;
+    displayName?: string;
+    department?: string;
+    password: string;
+  }): Promise<AuthSessionResponse> {
+    await ensureSeeded();
+    const users = readJson<StoredLocalUser[]>('users', []);
+    if (users.some((u) => u.role === 'admin')) {
+      throw new Error('Hệ thống đã hoàn tất khởi tạo Quản trị viên. Vui lòng đăng nhập bình thường.');
+    }
+    const username = payload.username.trim().toLowerCase();
+    if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
+      throw new Error('Tên đăng nhập chỉ gồm chữ thường, số, dấu chấm/gạch ngang (3–32 ký tự).');
+    }
+    const pwCheck = validatePasswordPolicy(payload.password, { role: 'admin', username });
+    if (!pwCheck.ok) {
+      throw new Error(pwCheck.error);
+    }
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const token = `${uid()}-${uid()}`;
+    const created: StoredLocalUser = {
+      id: uid(),
+      username,
+      displayName: payload.displayName?.trim() || 'Quản trị viên Hệ thống',
+      department: payload.department?.trim() || 'Ban Quản trị NCH',
+      role: 'admin',
+      isActive: true,
+      mustChangePassword: false,
+      createdAt: nowIso,
+      lastLoginAt: nowIso,
+      passwordHash: await hashLocalPassword(payload.password.trim()),
+    };
+    users.push(created);
+    writeJson('users', users);
+
+    const sessions = readJson<StoredLocalSession[]>('auth_sessions', []).filter(
+      (s) => new Date(s.expiresAt).getTime() > Date.now()
+    );
+    sessions.push({ token, userId: created.id, expiresAt });
+    writeJson('auth_sessions', sessions);
+
+    return { token, user: stripPassword(created), expiresAt };
   },
 
   async login(username: string, password: string): Promise<AuthSessionResponse> {
     await ensureSeeded();
     const users = readJson<StoredLocalUser[]>('users', []);
+    if (!users.some((u) => u.role === 'admin')) {
+      throw new Error(
+        'Hệ thống chưa được khởi tạo tài khoản Quản trị viên. Hãy hoàn tất bước Khởi tạo Quản trị lần đầu.'
+      );
+    }
     const idx = users.findIndex(
       (u) => u.username.toLowerCase() === username.trim().toLowerCase()
     );
@@ -1397,7 +1479,11 @@ export const standaloneStore = {
     if (idx < 0) throw new Error('Không tìm thấy tài khoản.');
     const ok = await verifyLocalPassword(currentPassword, users[idx].passwordHash);
     if (!ok) throw new Error('Mật khẩu hiện tại không chính xác.');
-    if (newPassword.trim().length < 6) throw new Error('Mật khẩu mới cần tối thiểu 6 ký tự.');
+    const pwCheck = validatePasswordPolicy(newPassword, {
+      role: users[idx].role,
+      username: users[idx].username,
+    });
+    if (!pwCheck.ok) throw new Error(pwCheck.error);
     users[idx].passwordHash = await hashLocalPassword(newPassword.trim());
     users[idx].mustChangePassword = false;
     writeJson('users', users);
@@ -1423,8 +1509,12 @@ export const standaloneStore = {
     if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
       throw new Error('Tên đăng nhập chỉ gồm chữ thường, số, dấu chấm/gạch ngang (3–32 ký tự).');
     }
-    if (payload.password.trim().length < 6) {
-      throw new Error('Mật khẩu cần tối thiểu 6 ký tự.');
+    const pwCheck = validatePasswordPolicy(payload.password, {
+      role: payload.role,
+      username,
+    });
+    if (!pwCheck.ok) {
+      throw new Error(pwCheck.error);
     }
     const users = readJson<StoredLocalUser[]>('users', []);
     if (users.some((u) => u.username.toLowerCase() === username)) {
@@ -1473,7 +1563,11 @@ export const standaloneStore = {
     cur.role = nextRole;
     cur.isActive = nextActive;
     if (patch.newPassword?.trim()) {
-      if (patch.newPassword.trim().length < 6) throw new Error('Mật khẩu đặt lại cần tối thiểu 6 ký tự.');
+      const pwCheck = validatePasswordPolicy(patch.newPassword, {
+        role: nextRole,
+        username: cur.username,
+      });
+      if (!pwCheck.ok) throw new Error(pwCheck.error);
       cur.passwordHash = await hashLocalPassword(patch.newPassword.trim());
     }
     users[idx] = cur;
@@ -1544,7 +1638,7 @@ export const standaloneStore = {
         model: p.model,
         liveModel: p.liveModel,
         sttModel: p.sttModel,
-        baseUrl: p.baseUrl,
+        baseUrl: isAdmin ? p.baseUrl : undefined,
       };
     }
     return {
@@ -1576,6 +1670,18 @@ export const standaloneStore = {
         >
       >;
     };
+    if (p.providerUpdates && user.role !== 'admin') {
+      const triesThirdParty =
+        Boolean(p.providerUpdates.custom) ||
+        Object.values(p.providerUpdates).some(
+          (u) => u && typeof u.baseUrl === 'string' && u.baseUrl.trim().length > 0
+        );
+      if (triesThirdParty) {
+        throw new Error(
+          '403: Chỉ Quản trị viên cao nhất (admin) mới được phép cấu hình cổng API bên thứ 3 hoặc Base URL tùy chỉnh.'
+        );
+      }
+    }
     if (p.engineMode) doc.engineMode = p.engineMode;
     if (p.liveProvider) doc.liveProvider = p.liveProvider;
     if (p.sttProvider) doc.sttProvider = p.sttProvider;
@@ -1594,7 +1700,7 @@ export const standaloneStore = {
         if (!upd || !doc.providers[id]) continue;
         if ('apiKey' in upd) {
           if (user.role !== 'admin') {
-            throw new Error('Chỉ Quản trị viên mới được phép thay đổi API Quản trị mặc định.');
+            throw new Error('403: Chỉ Quản trị viên mới được phép thay đổi API Quản trị mặc định.');
           }
           if (upd.apiKey === null) {
             const kept = readJson<StoredLocalApiKey[]>('api_keys', []).filter(
@@ -1611,7 +1717,9 @@ export const standaloneStore = {
             });
           }
         }
-        if (typeof upd.baseUrl === 'string') doc.providers[id].baseUrl = upd.baseUrl.trim();
+        if (typeof upd.baseUrl === 'string' && user.role === 'admin') {
+          doc.providers[id].baseUrl = upd.baseUrl.trim();
+        }
         const hasCustomBase = Boolean(doc.providers[id].baseUrl?.trim());
         if (upd.model?.trim()) {
           doc.providers[id].model =
@@ -1681,7 +1789,19 @@ export const standaloneStore = {
     const user = await this.requireAuth(token);
     const scope: ApiKeyScope = payload.scope === 'admin' ? 'admin' : 'user';
     if (scope === 'admin' && user.role !== 'admin') {
-      throw new Error('Chỉ Quản trị viên mới có quyền thêm API Quản trị mặc định.');
+      throw new Error('403: Chỉ Quản trị viên mới có quyền thêm API Quản trị mặc định.');
+    }
+    if (
+      user.role !== 'admin' &&
+      hasThirdPartyGatewayConfig({
+        provider: payload.provider,
+        baseUrl: payload.baseUrl,
+        apiFormat: payload.apiFormat,
+      })
+    ) {
+      throw new Error(
+        '403: Chỉ Quản trị viên cao nhất (admin) mới được phép cấu hình cổng API bên thứ 3 (nhà cung cấp custom, Base URL hoặc định dạng giao thức apiFormat).'
+      );
     }
     const cleanKey = (payload.apiKey ?? '').trim();
     if (!cleanKey && payload.provider !== 'custom') {
@@ -1701,8 +1821,8 @@ export const standaloneStore = {
       scope === 'admin'
         ? `${AI_PROVIDER_CATALOG[payload.provider].name} Quản trị #${nextNum}`
         : `${AI_PROVIDER_CATALOG[payload.provider].name} Cá nhân #${nextNum}`;
-    const cleanBaseUrl = payload.baseUrl?.trim() || undefined;
-    const apiFormat: ApiFormat = payload.apiFormat || 'auto';
+    const cleanBaseUrl = user.role === 'admin' ? payload.baseUrl?.trim() || undefined : undefined;
+    const apiFormat: ApiFormat = user.role === 'admin' ? payload.apiFormat || 'auto' : 'auto';
 
     const created: StoredLocalApiKey = {
       id: uid(),
@@ -1743,6 +1863,11 @@ export const standaloneStore = {
   ): Promise<{ ok: boolean; models: string[]; endpoint: string; error?: string }> {
     await ensureSeeded();
     const user = await this.requireAuth(token);
+    if (user.role !== 'admin') {
+      throw new Error(
+        '403: Chỉ Quản trị viên cao nhất (admin) mới được phép quét danh sách Model từ cổng API bên ngoài.'
+      );
+    }
     let baseUrl = payload.baseUrl?.trim() || '';
     let apiKey = payload.apiKey?.trim() || '';
     let apiFormat: ApiFormat | undefined = payload.apiFormat;
@@ -1752,10 +1877,10 @@ export const standaloneStore = {
       const found = keys.find((k) => k.id === payload.keyId);
       if (found) {
         if (found.scope === 'admin' && user.role !== 'admin') {
-          throw new Error('Chỉ Quản trị viên mới có quyền thao tác trên API Quản trị mặc định.');
+          throw new Error('403: Chỉ Quản trị viên mới có quyền thao tác trên API Quản trị mặc định.');
         }
         if (found.scope === 'user' && found.ownerUserId !== user.id) {
-          throw new Error('Bạn không có quyền thao tác trên API Key của người dùng khác.');
+          throw new Error('403: Bạn không có quyền thao tác trên API Key của người dùng khác.');
         }
         baseUrl = baseUrl || found.baseUrl || '';
         apiKey = apiKey || deobfuscateLocalSecret(found.secret);
@@ -1797,18 +1922,30 @@ export const standaloneStore = {
     if (idx < 0) throw new Error('Không tìm thấy API Key.');
     const cur = keys[idx];
     if (cur.scope === 'admin' && user.role !== 'admin') {
-      throw new Error('Chỉ Quản trị viên mới có quyền chỉnh sửa API Quản trị mặc định.');
+      throw new Error('403: Chỉ Quản trị viên mới có quyền chỉnh sửa API Quản trị mặc định.');
     }
     if (cur.scope === 'user' && cur.ownerUserId !== user.id) {
-      throw new Error('Bạn không có quyền chỉnh sửa API Key của người dùng khác.');
+      throw new Error('403: Bạn không có quyền chỉnh sửa API Key của người dùng khác.');
+    }
+    if (
+      user.role !== 'admin' &&
+      hasThirdPartyGatewayConfig({
+        provider: cur.provider,
+        baseUrl: patch.baseUrl,
+        apiFormat: patch.apiFormat,
+      })
+    ) {
+      throw new Error(
+        '403: Chỉ Quản trị viên cao nhất (admin) mới được phép cấu hình cổng API bên thứ 3 (Base URL hoặc apiFormat).'
+      );
     }
     if (patch.label?.trim()) cur.label = patch.label.trim();
     if (typeof patch.enabled === 'boolean') cur.enabled = patch.enabled;
     if (typeof patch.priority === 'number') cur.priority = patch.priority;
-    if (patch.baseUrl !== undefined) {
+    if (patch.baseUrl !== undefined && user.role === 'admin') {
       cur.baseUrl = patch.baseUrl?.trim() || undefined;
     }
-    if (patch.apiFormat !== undefined) {
+    if (patch.apiFormat !== undefined && user.role === 'admin') {
       cur.apiFormat = patch.apiFormat;
     }
     if (patch.model !== undefined) {
@@ -1838,10 +1975,10 @@ export const standaloneStore = {
     const found = keys.find((k) => k.id === id);
     if (!found) throw new Error('Không tìm thấy API Key.');
     if (found.scope === 'admin' && user.role !== 'admin') {
-      throw new Error('Chỉ Quản trị viên mới có quyền xóa API Quản trị mặc định.');
+      throw new Error('403: Chỉ Quản trị viên mới có quyền xóa API Quản trị mặc định.');
     }
     if (found.scope === 'user' && found.ownerUserId !== user.id) {
-      throw new Error('Bạn không có quyền xóa API Key của người dùng khác.');
+      throw new Error('403: Bạn không có quyền xóa API Key của người dùng khác.');
     }
     writeJson(
       'api_keys',
@@ -1860,15 +1997,16 @@ export const standaloneStore = {
     const found = keys.find((k) => k.id === id);
     if (!found) throw new Error('Không tìm thấy API Key.');
     if (found.scope === 'admin' && user.role !== 'admin') {
-      throw new Error('Chỉ Quản trị viên mới có quyền kiểm tra từng API Quản trị mặc định.');
+      throw new Error('403: Chỉ Quản trị viên mới có quyền kiểm tra từng API Quản trị mặc định.');
     }
     if (found.scope === 'user' && found.ownerUserId !== user.id) {
-      throw new Error('Bạn không có quyền kiểm tra API Key của người dùng khác.');
+      throw new Error('403: Bạn không có quyền kiểm tra API Key của người dùng khác.');
     }
 
     const doc = getSettingsDoc();
     const pDoc = doc.providers[found.provider];
-    const effectiveBaseUrl = found.baseUrl || pDoc.baseUrl;
+    const effectiveBaseUrl =
+      found.scope === 'admin' || user.role === 'admin' ? found.baseUrl || pDoc.baseUrl : undefined;
     const rawModel = found.model || pDoc.model;
     const model =
       !effectiveBaseUrl && found.provider === 'gemini'
@@ -1884,7 +2022,7 @@ export const standaloneStore = {
           apiKey: deobfuscateLocalSecret(found.secret),
           model,
           baseUrl: effectiveBaseUrl,
-          apiFormat: found.apiFormat || 'auto',
+          apiFormat: found.scope === 'admin' || user.role === 'admin' ? found.apiFormat || 'auto' : 'auto',
         },
         'You are a concise medical translator. Reply in Vietnamese only.',
         'Translate strictly to Vietnamese: Tetralogy of Fallot'
@@ -1919,14 +2057,27 @@ export const standaloneStore = {
     }
   ): Promise<{ ok: boolean; latencyMs: number; message: string; sampleReply?: string }> {
     await ensureSeeded();
-    await this.requireAuth(token);
+    const user = await this.requireAuth(token);
+    if (
+      user.role !== 'admin' &&
+      hasThirdPartyGatewayConfig({
+        provider: payload.provider,
+        baseUrl: payload.baseUrl,
+        apiFormat: payload.apiFormat,
+      })
+    ) {
+      throw new Error(
+        '403: Chỉ Quản trị viên cao nhất (admin) mới được phép kiểm tra hoặc cấu hình cổng API bên thứ 3.'
+      );
+    }
     const started = Date.now();
     try {
       const doc = getSettingsDoc();
       const pDoc = doc.providers[payload.provider];
 
       if (payload.apiKey?.trim()) {
-        const effectiveBaseUrl = payload.baseUrl?.trim() || pDoc.baseUrl;
+        const effectiveBaseUrl =
+          user.role === 'admin' ? payload.baseUrl?.trim() || pDoc.baseUrl : undefined;
         const rawModel = payload.model?.trim() || pDoc.model;
         const model =
           !effectiveBaseUrl && payload.provider === 'gemini'
@@ -1940,7 +2091,7 @@ export const standaloneStore = {
             apiKey: payload.apiKey.trim(),
             model,
             baseUrl: effectiveBaseUrl,
-            apiFormat: payload.apiFormat || 'auto',
+            apiFormat: user.role === 'admin' ? payload.apiFormat || 'auto' : 'auto',
           },
           'You are a concise medical translator. Reply in Vietnamese only.',
           'Translate strictly to Vietnamese: Tetralogy of Fallot'
@@ -1955,8 +2106,8 @@ export const standaloneStore = {
 
       const candidates = await resolveStandaloneKeyCandidates(token, payload.provider, {
         model: payload.model,
-        baseUrl: payload.baseUrl,
-        apiFormat: payload.apiFormat,
+        baseUrl: user.role === 'admin' ? payload.baseUrl : undefined,
+        apiFormat: user.role === 'admin' ? payload.apiFormat : undefined,
       });
       if (candidates.length === 0) {
         return {
@@ -2135,6 +2286,16 @@ export const standaloneStore = {
     if (!file.name.toLowerCase().endsWith('.csv')) {
       throw new Error(
         'Ở chế độ chạy độc lập trên trình duyệt GitHub Pages, vui lòng lưu file Excel dưới dạng CSV (UTF-8) để nhập. (Định dạng .xlsx được hỗ trợ trực tiếp khi cài Máy chủ Ubuntu/Windows.)'
+      );
+    }
+    if (file.size === 0) {
+      throw new Error('File tải lên trống, không có dữ liệu thuật ngữ.');
+    }
+    if (file.size > MAX_GLOSSARY_FILE_BYTES) {
+      throw new Error(
+        `File từ điển vượt quá giới hạn dung lượng an toàn (tối đa ${Math.round(
+          MAX_GLOSSARY_FILE_BYTES / (1024 * 1024)
+        )} MB).`
       );
     }
     const text = await file.text();
