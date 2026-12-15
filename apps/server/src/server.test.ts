@@ -306,7 +306,7 @@ test('RBAC: Admin setup, Editor role grant, protected Glossary edits, Excel uplo
     const healthRes = await app.inject({ method: 'GET', url: '/api/health' });
     assert.equal(healthRes.statusCode, 200);
     assert.equal(healthRes.json().status, 'ok');
-    assert.equal(healthRes.json().version, '1.5.0');
+    assert.equal(healthRes.json().version, '1.6.0');
 
     // Verify pediatric categories and 150+ terms seeded automatically
     const catRes = await app.inject({ method: 'GET', url: '/api/glossary/categories' });
@@ -1094,3 +1094,149 @@ test('Third-Party API Gateway RBAC: Admin-only configuration (403 for viewer/edi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.6.0 Server Settings & Live WebSocket: VAD/noise/TTS/DisplayPreferences persistence, clamping, and session.update_audio_config', async () => {
+  const { WebSocket } = await import('ws');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nch-v160-'));
+  const { app } = await createAppServer({
+    dataDir: tmpDir,
+    dbPath: path.join(tmpDir, 'v160.db'),
+    masterKey: crypto.randomBytes(32),
+    webDistDir: path.join(tmpDir, 'nonexistent'),
+  });
+
+  try {
+    const { token: adminToken, headers: adminHeaders } = await bootstrapAdmin(app);
+
+    // 1. Default settings contain v1.6.0 VAD & DisplayPreferences fields
+    const initialRes = await app.inject({ method: 'GET', url: '/api/settings', headers: adminHeaders });
+    assert.equal(initialRes.statusCode, 200);
+    const initial = initialRes.json();
+    assert.equal(initial.speechPacePreset, 'balanced');
+    assert.equal(initial.silencePauseMs, 1050);
+    assert.equal(initial.maxUtteranceMs, 13000);
+    assert.equal(initial.noiseSensitivity, 'normal');
+    assert.equal(initial.displayPrefs.layout, 'three_col');
+    assert.equal(initial.displayPrefs.cabinFontSizePx, 26);
+
+    // 2. PUT /api/settings clamps out-of-range VAD/TTS/Display values and syncs fontSizePx & ledTheme
+    const putRes = await app.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      headers: adminHeaders,
+      payload: {
+        speechPacePreset: 'custom',
+        silencePauseMs: 50, // clamped -> 400
+        maxUtteranceMs: 99999, // clamped -> 25000
+        noiseSensitivity: 'noisy',
+        ttsRate: 3.0, // clamped -> 1.5
+        ttsVoice: 'Google Tiếng Việt',
+        displayPrefs: {
+          layout: 'lower_third',
+          cabinFontSizePx: 32,
+          ledFontSizePx: 60,
+          lineHeight: 1.7,
+          fontWeight: 'normal',
+          textAlign: 'center',
+          order: 'newest_top',
+          ledMaxSegments: 2,
+          ledColorPreset: 'chroma_green',
+          lowerThirdBg: 'chroma_green',
+        },
+        customDisplayPresets: [
+          {
+            id: 'hall-obs-1',
+            name: 'Hội trường A · OBS',
+            prefs: {
+              layout: 'lower_third',
+              cabinFontSizePx: 32,
+              ledFontSizePx: 60,
+              ledColorPreset: 'chroma_green',
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(putRes.statusCode, 200);
+    const updated = putRes.json();
+    assert.equal(updated.silencePauseMs, 400);
+    assert.equal(updated.maxUtteranceMs, 25000);
+    assert.equal(updated.noiseSensitivity, 'noisy');
+    assert.equal(updated.ttsRate, 1.5);
+    assert.equal(updated.ttsVoice, 'Google Tiếng Việt');
+    assert.equal(updated.fontSizePx, 32);
+    assert.equal(updated.ledTheme, 'dark');
+    assert.equal(updated.displayPrefs.layout, 'lower_third');
+    assert.equal(updated.displayPrefs.order, 'newest_top');
+    assert.equal(updated.displayPrefs.ledColorPreset, 'chroma_green');
+    assert.equal(updated.customDisplayPresets.length, 1);
+    assert.equal(updated.customDisplayPresets[0].name, 'Hội trường A · OBS');
+
+    // 3. Live WebSocket session.start + session.update_audio_config + audio.commit
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const addr = app.server.address() as { port: number };
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws`);
+
+    const received: Array<{ type: string; message?: string; sessionId?: string }> = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WebSocket test timeout')), 5000);
+      ws.on('open', () => {
+        ws.send(
+          JSON.stringify({
+            type: 'session.start',
+            authToken: adminToken,
+            mode: 'cabin',
+            sourceLang: 'en',
+            targetLang: 'vi',
+            engineMode: 'expert_pipeline',
+            activeCategoryIds: [],
+            enableTts: false,
+            silencePauseMs: 650,
+            maxUtteranceMs: 8000,
+            noiseSensitivity: 'noisy',
+          })
+        );
+      });
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString()) as { type: string; message?: string; sessionId?: string };
+        received.push(msg);
+        if (msg.type === 'session.ready') {
+          ws.send(
+            JSON.stringify({
+              type: 'session.update_audio_config',
+              silencePauseMs: 1650,
+              maxUtteranceMs: 20000,
+              noiseSensitivity: 'quiet',
+            })
+          );
+          ws.send(JSON.stringify({ type: 'audio.commit' }));
+        }
+        if (msg.type === 'status' && msg.message?.includes('1.65s') && msg.message?.includes('Phòng kín')) {
+          clearTimeout(timer);
+          ws.send(JSON.stringify({ type: 'session.stop' }));
+          resolve();
+        }
+      });
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    ws.close();
+    assert.ok(received.some((m) => m.type === 'session.ready'));
+    assert.ok(
+      received.some(
+        (m) =>
+          m.type === 'status' &&
+          m.message?.includes('1.65s') &&
+          m.message?.includes('20s') &&
+          m.message?.includes('Phòng kín')
+      )
+    );
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

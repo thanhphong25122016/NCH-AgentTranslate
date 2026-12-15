@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   BookOpen,
   Download,
+  ExternalLink,
   History,
   KeyRound,
   LogIn,
@@ -26,30 +27,48 @@ import {
   Wifi,
   WifiOff,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   AI_PROVIDER_CATALOG,
+  CABIN_FONT_SIZE_MAX,
+  CABIN_FONT_SIZE_MIN,
+  clampSpeechTimingConfig,
   classifyFailoverError,
+  DEFAULT_DISPLAY_PREFERENCES,
   FOREIGN_LANGUAGES,
+  getNoiseSensitivityThresholds,
   LANGUAGES,
   matchGlossaryTerms,
+  MAX_CUSTOM_DISPLAY_PRESETS,
+  normalizeDisplayPreferences,
   resolveEffectiveApiFormat,
+  resolveSpeechPresetValues,
+  sanitizeCustomDisplayPresets,
   type AppSettings,
   type AudioSourceMode,
+  type DisplayPreferences,
+  type DisplayPreset,
   type ForeignLanguageCode,
   type GlossaryCategory,
   type LanguageCode,
   type MatchedGlossaryTerm,
+  type NoiseSensitivity,
+  type SpeechPacePreset,
   type TranscriptSegment,
   type UserAccount,
+  type VadAudioMetrics,
   type WsServerMessage,
 } from '@nch/shared';
 import { AdminView } from './components/AdminView';
+import { AudioPacePopover, type AudioPaceChangePatch } from './components/AudioPacePopover';
 import { AudienceRoomView } from './components/AudienceRoomView';
 import { AuthModal } from './components/AuthModal';
+import { DisplayCustomizePopover } from './components/DisplayCustomizePopover';
 import { GlossaryView } from './components/GlossaryView';
 import { HistoryView } from './components/HistoryView';
 import { LedProjectionOverlay } from './components/LedProjectionOverlay';
+import { PresenterWindowView } from './components/PresenterWindowView';
 import { QrRoomModal } from './components/QrRoomModal';
 import { SettingsView } from './components/SettingsView';
 import { TwoWayView } from './components/TwoWayView';
@@ -74,6 +93,12 @@ import { StreamingAudioPlayer } from './lib/audioPlayer';
 import { renderHighlightedMedicalText } from './lib/highlight';
 import { getNativeShellKind } from './lib/nativeHttp';
 import {
+  attachPresenterHostChannel,
+  openPresenterWindow,
+  publishPresenterState,
+  type PresenterSyncState,
+} from './lib/presenterSync';
+import {
   callDirectGeminiAudioTranslate,
   executeStandaloneWithFailover,
   markStandaloneKeyFailure,
@@ -85,6 +110,27 @@ import {
 } from './lib/standaloneRuntime';
 
 type MainTab = 'cabin' | 'twoway' | 'glossary' | 'history' | 'admin' | 'settings';
+
+const LOCAL_DISPLAY_PREFS_KEY = 'nch_display_prefs_v1';
+const LOCAL_DISPLAY_PRESETS_KEY = 'nch_custom_display_presets_v1';
+
+function readCachedDisplayPrefs(): DisplayPreferences {
+  try {
+    const raw = localStorage.getItem(LOCAL_DISPLAY_PREFS_KEY);
+    return raw ? normalizeDisplayPreferences(JSON.parse(raw) as Partial<DisplayPreferences>) : DEFAULT_DISPLAY_PREFERENCES;
+  } catch {
+    return DEFAULT_DISPLAY_PREFERENCES;
+  }
+}
+
+function readCachedCustomPresets(): DisplayPreset[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_DISPLAY_PRESETS_KEY);
+    return raw ? sanitizeCustomDisplayPresets(JSON.parse(raw)) : [];
+  } catch {
+    return [];
+  }
+}
 
 const SAMPLE_MEDICAL_SENTENCES: Record<LanguageCode, string> = {
   en: 'We are now evaluating a 3-month-old infant diagnosed with Tetralogy of Fallot, presenting with severe cyanotic episodes and requiring ECMO support in the Pediatric Intensive Care Unit.',
@@ -102,13 +148,22 @@ function formatDuration(sec: number): string {
 }
 
 export const App: React.FC = () => {
-  const roomQuery = useMemo(() => {
+  const viewMode = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get('room')?.trim().toUpperCase() || null;
+    const room = params.get('room')?.trim().toUpperCase() || null;
+    const isPresenter =
+      params.get('presenter') === '1' ||
+      params.get('presenter') === 'true' ||
+      window.location.hash.toLowerCase() === '#presenter';
+    return { room, isPresenter };
   }, []);
 
-  if (roomQuery) {
-    return <AudienceRoomView roomCode={roomQuery} />;
+  if (viewMode.isPresenter) {
+    return <PresenterWindowView />;
+  }
+
+  if (viewMode.room) {
+    return <AudienceRoomView roomCode={viewMode.room} />;
   }
 
   return <InterpreterWorkspace />;
@@ -136,6 +191,13 @@ const InterpreterWorkspace: React.FC = () => {
   const [devices, setDevices] = useState<AudioInputDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [enableTts, setEnableTts] = useState(false);
+  const [ttsRate, setTtsRate] = useState(1.0);
+  const [ttsVoice, setTtsVoice] = useState('default');
+  const [speechPacePreset, setSpeechPacePreset] = useState<SpeechPacePreset>('balanced');
+  const [silencePauseMs, setSilencePauseMs] = useState(1050);
+  const [maxUtteranceMs, setMaxUtteranceMs] = useState(13000);
+  const [noiseSensitivity, setNoiseSensitivity] = useState<NoiseSensitivity>('normal');
+  const [audioMetrics, setAudioMetrics] = useState<VadAudioMetrics | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
   const [micMuted, setMicMuted] = useState(false);
 
@@ -164,6 +226,12 @@ const InterpreterWorkspace: React.FC = () => {
   const [selectedTermId, setSelectedTermId] = useState<string | null>(null);
   const [showLed, setShowLed] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
+  const [displayPrefs, setDisplayPrefs] = useState<DisplayPreferences>(() =>
+    readCachedDisplayPrefs()
+  );
+  const [customDisplayPresets, setCustomDisplayPresets] = useState<DisplayPreset[]>(() =>
+    readCachedCustomPresets()
+  );
 
   // Refs for active WebSocket, standalone Gemini Live, audio capture, browser STT, audio playback
   const wsRef = useRef<WebSocket | null>(null);
@@ -174,6 +242,29 @@ const InterpreterWorkspace: React.FC = () => {
   const sessionRunIdRef = useRef<number>(0);
   const sourceLangRef = useRef<LanguageCode>(sourceLang);
   const targetLangRef = useRef<LanguageCode>(targetLang);
+  const enableTtsRef = useRef<boolean>(enableTts);
+  const ttsRateRef = useRef<number>(ttsRate);
+  const ttsVoiceRef = useRef<string>(ttsVoice);
+  const speechPacePresetRef = useRef<SpeechPacePreset>(speechPacePreset);
+  const silencePauseMsRef = useRef<number>(silencePauseMs);
+  const maxUtteranceMsRef = useRef<number>(maxUtteranceMs);
+  const noiseSensitivityRef = useRef<NoiseSensitivity>(noiseSensitivity);
+  const displayPrefsRef = useRef<DisplayPreferences>(displayPrefs);
+  const lastMetricsPushRef = useRef<number>(0);
+  const audioSaveTimerRef = useRef<number | null>(null);
+  const displaySaveTimerRef = useRef<number | null>(null);
+  const presenterChannelRef = useRef<BroadcastChannel | null>(null);
+  const presenterStateRef = useRef<PresenterSyncState>({
+    updatedAt: Date.now(),
+    sourceLang: 'en',
+    targetLang: 'vi',
+    isLive: false,
+    roomCode: null,
+    viewerCount: 0,
+    segments: [],
+    partialText: null,
+    displayPrefs: DEFAULT_DISPLAY_PREFERENCES,
+  });
   const standaloneSeqRef = useRef<number>(0);
   const standaloneSessionIdRef = useRef<string | null>(null);
   const captureRef = useRef<PcmCaptureHandle | null>(null);
@@ -189,6 +280,165 @@ const InterpreterWorkspace: React.FC = () => {
     targetLangRef.current = targetLang;
   }, [sourceLang, targetLang]);
 
+  useEffect(() => {
+    enableTtsRef.current = enableTts;
+    ttsRateRef.current = ttsRate;
+    ttsVoiceRef.current = ttsVoice;
+    speechPacePresetRef.current = speechPacePreset;
+    silencePauseMsRef.current = silencePauseMs;
+    maxUtteranceMsRef.current = maxUtteranceMs;
+    noiseSensitivityRef.current = noiseSensitivity;
+  }, [
+    enableTts,
+    ttsRate,
+    ttsVoice,
+    speechPacePreset,
+    silencePauseMs,
+    maxUtteranceMs,
+    noiseSensitivity,
+  ]);
+
+  useEffect(() => {
+    displayPrefsRef.current = displayPrefs;
+  }, [displayPrefs]);
+
+  const persistDisplayPrefs = (nextPrefs: DisplayPreferences, nextPresets?: DisplayPreset[]) => {
+    try {
+      localStorage.setItem(LOCAL_DISPLAY_PREFS_KEY, JSON.stringify(nextPrefs));
+      if (nextPresets) {
+        localStorage.setItem(LOCAL_DISPLAY_PRESETS_KEY, JSON.stringify(nextPresets));
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    setSettings((prev) =>
+      prev
+        ? {
+            ...prev,
+            fontSizePx: nextPrefs.cabinFontSizePx,
+            ledTheme: nextPrefs.ledColorPreset === 'light_ink' ? 'light' : 'dark',
+            displayPrefs: nextPrefs,
+            ...(nextPresets ? { customDisplayPresets: nextPresets } : {}),
+          }
+        : prev
+    );
+
+    if (currentUser) {
+      if (displaySaveTimerRef.current !== null) {
+        window.clearTimeout(displaySaveTimerRef.current);
+      }
+      displaySaveTimerRef.current = window.setTimeout(() => {
+        void api
+          .updateSettings({
+            displayPrefs: nextPrefs,
+            fontSizePx: nextPrefs.cabinFontSizePx,
+            ledTheme: nextPrefs.ledColorPreset === 'light_ink' ? 'light' : 'dark',
+            ...(nextPresets ? { customDisplayPresets: nextPresets } : {}),
+          })
+          .then((saved) => setSettings(saved))
+          .catch(() => undefined);
+      }, 280);
+    }
+  };
+
+  const handleDisplayPrefsChange = (patch: Partial<DisplayPreferences>) => {
+    const next = normalizeDisplayPreferences({
+      ...displayPrefsRef.current,
+      ...patch,
+    });
+    displayPrefsRef.current = next;
+    setDisplayPrefs(next);
+    persistDisplayPrefs(next);
+  };
+
+  const handleApplyDisplayPreset = (preset: DisplayPreset) => {
+    const next = normalizeDisplayPreferences({
+      ...preset.prefs,
+      activePresetId: preset.id,
+    });
+    displayPrefsRef.current = next;
+    setDisplayPrefs(next);
+    persistDisplayPrefs(next);
+  };
+
+  const handleSaveCustomPreset = (name: string) => {
+    const clean = name.trim().slice(0, 60);
+    if (!clean) return;
+    const id = `custom-${Date.now().toString(36)}`;
+    const newPreset: DisplayPreset = {
+      id,
+      name: clean,
+      builtIn: false,
+      prefs: normalizeDisplayPreferences({
+        ...displayPrefsRef.current,
+        activePresetId: id,
+      }),
+    };
+    const nextList = [newPreset, ...customDisplayPresets].slice(0, MAX_CUSTOM_DISPLAY_PRESETS);
+    setCustomDisplayPresets(nextList);
+    displayPrefsRef.current = newPreset.prefs;
+    setDisplayPrefs(newPreset.prefs);
+    persistDisplayPrefs(newPreset.prefs, nextList);
+    setNotice({ level: 'info', text: `Đã lưu Preset hiển thị "${clean}".` });
+  };
+
+  const handleDeleteCustomPreset = (id: string) => {
+    const nextList = customDisplayPresets.filter((p) => p.id !== id);
+    setCustomDisplayPresets(nextList);
+    const nextPrefs =
+      displayPrefsRef.current.activePresetId === id
+        ? { ...displayPrefsRef.current, activePresetId: undefined }
+        : displayPrefsRef.current;
+    displayPrefsRef.current = nextPrefs;
+    setDisplayPrefs(nextPrefs);
+    persistDisplayPrefs(nextPrefs, nextList);
+  };
+
+  const handleOpenPresenterWindow = () => {
+    publishPresenterState(presenterStateRef.current, presenterChannelRef.current);
+    const popup = openPresenterWindow();
+    if (!popup) {
+      setNotice({
+        level: 'warning',
+        text: 'Trình duyệt đang chặn cửa sổ bật lên (Pop-up). Hãy cho phép Pop-up cho trang này để mở Màn hình chiếu rời 2 màn hình.',
+      });
+    }
+  };
+
+  const syncAudioStateFromSettings = (s: AppSettings) => {
+    const timing = clampSpeechTimingConfig({
+      speechPacePreset: s.speechPacePreset,
+      silencePauseMs: s.silencePauseMs,
+      maxUtteranceMs: s.maxUtteranceMs,
+      noiseSensitivity: s.noiseSensitivity,
+      ttsRate: s.ttsRate,
+    });
+    setEnableTts(s.enableTts);
+    setTtsRate(timing.ttsRate);
+    setTtsVoice(s.ttsVoice || 'default');
+    setSpeechPacePreset(timing.speechPacePreset);
+    setSilencePauseMs(timing.silencePauseMs);
+    setMaxUtteranceMs(timing.maxUtteranceMs);
+    setNoiseSensitivity(timing.noiseSensitivity);
+    vadCollectorRef.current?.updateConfig({
+      silencePauseMs: timing.silencePauseMs,
+      maxUtteranceMs: timing.maxUtteranceMs,
+      minSpeechMs: resolveSpeechPresetValues(timing.speechPacePreset).minSpeechMs,
+      noiseSensitivity: timing.noiseSensitivity,
+    });
+
+    const normalizedDisplay = normalizeDisplayPreferences(s.displayPrefs, {
+      fontSizePx: s.fontSizePx,
+      ledTheme: s.ledTheme,
+    });
+    displayPrefsRef.current = normalizedDisplay;
+    setDisplayPrefs(normalizedDisplay);
+    if (Array.isArray(s.customDisplayPresets)) {
+      setCustomDisplayPresets(sanitizeCustomDisplayPresets(s.customDisplayPresets));
+    }
+  };
+
   const loadInitialData = async () => {
     try {
       const detected = await detectRuntimeMode();
@@ -199,7 +449,7 @@ const InterpreterWorkspace: React.FC = () => {
         api.authMe(),
       ]);
       setSettings(s);
-      setEnableTts(s.enableTts);
+      syncAudioStateFromSettings(s);
       setCategories(cats);
       setCurrentUser(auth.user);
       setNeedsAdminSetup(Boolean(auth.needsAdminSetup));
@@ -226,7 +476,34 @@ const InterpreterWorkspace: React.FC = () => {
     void loadInitialData();
     void listAudioInputDevices().then(setDevices);
     playerRef.current = new StreamingAudioPlayer();
+
+    const host = attachPresenterHostChannel({
+      getLatestState: () => presenterStateRef.current,
+      onRemoteDisplayPrefsPatch: (patch) => {
+        const next = normalizeDisplayPreferences({
+          ...displayPrefsRef.current,
+          ...patch,
+        });
+        displayPrefsRef.current = next;
+        setDisplayPrefs(next);
+        try {
+          localStorage.setItem(LOCAL_DISPLAY_PREFS_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+      },
+    });
+    presenterChannelRef.current = host.channel;
+
     return () => {
+      host.cleanup();
+      presenterChannelRef.current = null;
+      if (audioSaveTimerRef.current !== null) {
+        window.clearTimeout(audioSaveTimerRef.current);
+      }
+      if (displaySaveTimerRef.current !== null) {
+        window.clearTimeout(displaySaveTimerRef.current);
+      }
       sessionRunIdRef.current += 1;
       captureRef.current?.stop();
       browserSttRef.current?.stop();
@@ -238,6 +515,23 @@ const InterpreterWorkspace: React.FC = () => {
     };
   }, []);
 
+  // Broadcast live subtitle & display state to detached Dual-Screen Presenter window
+  useEffect(() => {
+    const nextState: PresenterSyncState = {
+      updatedAt: Date.now(),
+      sourceLang,
+      targetLang,
+      isLive,
+      roomCode,
+      viewerCount,
+      segments,
+      partialText,
+      displayPrefs,
+    };
+    presenterStateRef.current = nextState;
+    publishPresenterState(nextState, presenterChannelRef.current);
+  }, [sourceLang, targetLang, isLive, roomCode, viewerCount, segments, partialText, displayPrefs]);
+
   useEffect(() => {
     if (!isLive) return;
     const id = setInterval(() => setElapsedSec((s) => s + 1), 1000);
@@ -246,13 +540,13 @@ const InterpreterWorkspace: React.FC = () => {
 
   useEffect(() => {
     if (!autoScroll) return;
-    if (sourceScrollRef.current) {
-      sourceScrollRef.current.scrollTop = sourceScrollRef.current.scrollHeight;
-    }
-    if (targetScrollRef.current) {
-      targetScrollRef.current.scrollTop = targetScrollRef.current.scrollHeight;
-    }
-  }, [segments, partialText, autoScroll]);
+    const scrollToLatest = (el: HTMLDivElement | null) => {
+      if (!el) return;
+      el.scrollTop = displayPrefs.order === 'newest_top' ? 0 : el.scrollHeight;
+    };
+    scrollToLatest(sourceScrollRef.current);
+    scrollToLatest(targetScrollRef.current);
+  }, [segments, partialText, autoScroll, displayPrefs.order]);
 
   const enabledCategoryIds = useMemo(
     () => categories.filter((c) => c.enabled).map((c) => c.id),
@@ -345,6 +639,7 @@ const InterpreterWorkspace: React.FC = () => {
     setIsLive(false);
     setMicMuted(false);
     setPartialText(null);
+    setAudioMetrics(null);
     setWaveBars(new Array(18).fill(0.1));
   };
 
@@ -389,8 +684,13 @@ const InterpreterWorkspace: React.FC = () => {
     setPartialText(null);
     setSegments((prev) => [...prev, seg]);
     if (params.latencyMs) setLastLatencyMs(params.latencyMs);
-    if (enableTts) {
-      playerRef.current?.speakText(seg.translatedText, seg.targetLang, settings?.ttsRate ?? 1);
+    if (enableTtsRef.current) {
+      playerRef.current?.speakText(
+        seg.translatedText,
+        seg.targetLang,
+        ttsRateRef.current,
+        ttsVoiceRef.current
+      );
     }
   };
 
@@ -651,9 +951,17 @@ const InterpreterWorkspace: React.FC = () => {
         let audioQueueChain: Promise<void> = Promise.resolve();
 
         vadCollectorRef.current = createVadUtteranceCollector({
-          silencePauseMs: 1050,
-          maxUtteranceMs: 13000,
-          minSpeechMs: 420,
+          silencePauseMs: silencePauseMsRef.current,
+          maxUtteranceMs: maxUtteranceMsRef.current,
+          minSpeechMs: resolveSpeechPresetValues(speechPacePresetRef.current).minSpeechMs,
+          noiseSensitivity: noiseSensitivityRef.current,
+          onAudioMetrics: (metrics) => {
+            const now = Date.now();
+            if (now - lastMetricsPushRef.current >= 80) {
+              lastMetricsPushRef.current = now;
+              setAudioMetrics(metrics);
+            }
+          },
           onSpeechStateChange: (speaking) => {
             isSpeakingNow = speaking;
             if (sessionRunIdRef.current !== runId || directLiveConnected) return;
@@ -761,8 +1069,33 @@ const InterpreterWorkspace: React.FC = () => {
           onPcmChunk: (pcm16Base64, _sampleRate, rms, durationMs) => {
             if (directLiveRef.current && directLiveConnected) {
               directLiveRef.current.sendPcm16(pcm16Base64);
+              const now = Date.now();
+              if (now - lastMetricsPushRef.current >= 80) {
+                lastMetricsPushRef.current = now;
+                const thresh = getNoiseSensitivityThresholds(noiseSensitivityRef.current).minOnsetRms;
+                setAudioMetrics({
+                  rms,
+                  threshold: thresh,
+                  noiseFloor: thresh * 0.4,
+                  speaking: rms >= thresh,
+                  bufferedMs: 0,
+                });
+              }
             } else if (!useBrowserSpeech && nativeGeminiAudioCandidates.length > 0) {
               vadCollectorRef.current?.pushFrame(pcm16Base64, rms, durationMs);
+            } else {
+              const now = Date.now();
+              if (now - lastMetricsPushRef.current >= 80) {
+                lastMetricsPushRef.current = now;
+                const thresh = getNoiseSensitivityThresholds(noiseSensitivityRef.current).minOnsetRms;
+                setAudioMetrics({
+                  rms,
+                  threshold: thresh,
+                  noiseFloor: thresh * 0.4,
+                  speaking: rms >= thresh,
+                  bufferedMs: 0,
+                });
+              }
             }
           },
           onLevels: setWaveBars,
@@ -802,7 +1135,10 @@ const InterpreterWorkspace: React.FC = () => {
           sttProvider: settings?.sttProvider ?? 'gemini',
           translationProvider: settings?.translationProvider ?? 'gemini',
           activeCategoryIds: enabledCategoryIds,
-          enableTts,
+          enableTts: enableTtsRef.current,
+          silencePauseMs: silencePauseMsRef.current,
+          maxUtteranceMs: maxUtteranceMsRef.current,
+          noiseSensitivity: noiseSensitivityRef.current,
         })
       );
 
@@ -854,7 +1190,21 @@ const InterpreterWorkspace: React.FC = () => {
         const handle = await startPcmAudioCapture({
           sourceMode: audioSourceMode,
           deviceId: selectedDeviceId || undefined,
-          onPcmChunk: (pcm16Base64, sampleRate) => {
+          onPcmChunk: (pcm16Base64, sampleRate, rms) => {
+            const now = Date.now();
+            if (now - lastMetricsPushRef.current >= 80) {
+              lastMetricsPushRef.current = now;
+              const thresh = getNoiseSensitivityThresholds(
+                noiseSensitivityRef.current
+              ).serverRmsThreshold;
+              setAudioMetrics({
+                rms,
+                threshold: thresh,
+                noiseFloor: thresh * 0.4,
+                speaking: rms >= thresh,
+                bufferedMs: 0,
+              });
+            }
             if (!useBrowserStt && ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: 'audio.chunk', pcm16Base64, sampleRate }));
             }
@@ -904,15 +1254,16 @@ const InterpreterWorkspace: React.FC = () => {
           setPartialText(null);
           setSegments((prev) => [...prev, msg.segment]);
           if (msg.segment.latencyMs) setLastLatencyMs(msg.segment.latencyMs);
-          if (enableTts && settings?.engineMode === 'expert_pipeline') {
+          if (enableTtsRef.current && settings?.engineMode === 'expert_pipeline') {
             playerRef.current?.speakText(
               msg.segment.translatedText,
               msg.segment.targetLang,
-              settings.ttsRate
+              ttsRateRef.current,
+              ttsVoiceRef.current
             );
           }
         } else if (msg.type === 'audio.output') {
-          if (enableTts) {
+          if (enableTtsRef.current) {
             playerRef.current?.enqueuePcm24Base64(msg.pcm24Base64, msg.sampleRate);
           }
         } else if (msg.type === 'room.viewers') {
@@ -1065,11 +1416,172 @@ const InterpreterWorkspace: React.FC = () => {
     }
   };
 
-  const handleToggleTts = () => {
-    const next = !enableTts;
-    setEnableTts(next);
-    if (!next) playerRef.current?.stopAll();
+  const handleAudioConfigChange = (patch: AudioPaceChangePatch) => {
+    const nextPreset = patch.speechPacePreset ?? speechPacePresetRef.current;
+    const presetDefaults = resolveSpeechPresetValues(nextPreset);
+    const nextSilence =
+      patch.silencePauseMs ??
+      (patch.speechPacePreset && patch.speechPacePreset !== 'custom'
+        ? presetDefaults.silencePauseMs
+        : silencePauseMsRef.current);
+    const nextMaxUtterance =
+      patch.maxUtteranceMs ??
+      (patch.speechPacePreset && patch.speechPacePreset !== 'custom'
+        ? presetDefaults.maxUtteranceMs
+        : maxUtteranceMsRef.current);
+    const nextNoise = patch.noiseSensitivity ?? noiseSensitivityRef.current;
+    const nextTtsEnabled = patch.enableTts ?? enableTtsRef.current;
+    const nextTtsRate = patch.ttsRate ?? ttsRateRef.current;
+    const nextTtsVoice = patch.ttsVoice ?? ttsVoiceRef.current;
+
+    const clamped = clampSpeechTimingConfig({
+      speechPacePreset: nextPreset,
+      silencePauseMs: nextSilence,
+      maxUtteranceMs: nextMaxUtterance,
+      noiseSensitivity: nextNoise,
+      ttsRate: nextTtsRate,
+    });
+
+    setSpeechPacePreset(clamped.speechPacePreset);
+    setSilencePauseMs(clamped.silencePauseMs);
+    setMaxUtteranceMs(clamped.maxUtteranceMs);
+    setNoiseSensitivity(clamped.noiseSensitivity);
+    setEnableTts(nextTtsEnabled);
+    setTtsRate(clamped.ttsRate);
+    setTtsVoice(nextTtsVoice);
+
+    speechPacePresetRef.current = clamped.speechPacePreset;
+    silencePauseMsRef.current = clamped.silencePauseMs;
+    maxUtteranceMsRef.current = clamped.maxUtteranceMs;
+    noiseSensitivityRef.current = clamped.noiseSensitivity;
+    enableTtsRef.current = nextTtsEnabled;
+    ttsRateRef.current = clamped.ttsRate;
+    ttsVoiceRef.current = nextTtsVoice;
+
+    if (!nextTtsEnabled) {
+      playerRef.current?.stopAll();
+    }
+
+    // Apply immediately to active VAD collector (Standalone mode)
+    vadCollectorRef.current?.updateConfig({
+      silencePauseMs: clamped.silencePauseMs,
+      maxUtteranceMs: clamped.maxUtteranceMs,
+      minSpeechMs: resolveSpeechPresetValues(clamped.speechPacePreset).minSpeechMs,
+      noiseSensitivity: clamped.noiseSensitivity,
+    });
+
+    // Apply immediately to active Server WebSocket session (if open)
+    if (
+      wsRef.current?.readyState === WebSocket.OPEN &&
+      (patch.speechPacePreset !== undefined ||
+        patch.silencePauseMs !== undefined ||
+        patch.maxUtteranceMs !== undefined ||
+        patch.noiseSensitivity !== undefined)
+    ) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'session.update_audio_config',
+          silencePauseMs: clamped.silencePauseMs,
+          maxUtteranceMs: clamped.maxUtteranceMs,
+          noiseSensitivity: clamped.noiseSensitivity,
+        })
+      );
+    }
+
+    setSettings((prev) =>
+      prev
+        ? {
+            ...prev,
+            speechPacePreset: clamped.speechPacePreset,
+            silencePauseMs: clamped.silencePauseMs,
+            maxUtteranceMs: clamped.maxUtteranceMs,
+            noiseSensitivity: clamped.noiseSensitivity,
+            enableTts: nextTtsEnabled,
+            ttsRate: clamped.ttsRate,
+            ttsVoice: nextTtsVoice,
+          }
+        : prev
+    );
+
+    // Debounced persistence to Server / Standalone store when signed in
+    if (currentUser) {
+      if (audioSaveTimerRef.current !== null) {
+        window.clearTimeout(audioSaveTimerRef.current);
+      }
+      audioSaveTimerRef.current = window.setTimeout(() => {
+        void api
+          .updateSettings({
+            speechPacePreset: clamped.speechPacePreset,
+            silencePauseMs: clamped.silencePauseMs,
+            maxUtteranceMs: clamped.maxUtteranceMs,
+            noiseSensitivity: clamped.noiseSensitivity,
+            enableTts: nextTtsEnabled,
+            ttsRate: clamped.ttsRate,
+            ttsVoice: nextTtsVoice,
+          })
+          .then((saved) => setSettings(saved))
+          .catch(() => undefined);
+      }, 320);
+    }
   };
+
+  const handleToggleTts = () => {
+    handleAudioConfigChange({ enableTts: !enableTts });
+  };
+
+  const handleForceFlushTranslate = () => {
+    if (!isLive) return;
+    if (runtimeMode === 'standalone') {
+      if (vadCollectorRef.current) {
+        const emitted = vadCollectorRef.current.flushNow();
+        if (emitted) {
+          setPartialText({
+            sourceText: 'Đang chốt câu & dịch ngay...',
+            translatedText: '',
+          });
+        } else {
+          setNotice({
+            level: 'info',
+            text: 'Chưa có đoạn âm thanh nào đang chờ ngắt — hãy nói vào Micro rồi bấm "Ngắt & Dịch ngay" (hoặc phím Space).',
+          });
+        }
+      } else if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'audio.commit' }));
+      }
+      return;
+    }
+
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'audio.commit' }));
+      setPartialText({
+        sourceText: 'Đang chốt câu & dịch ngay...',
+        translatedText: '',
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (!isLive || tab !== 'cabin' || authModalMode || showQrModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase() ?? '';
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        tag === 'BUTTON' ||
+        tag === 'A' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleForceFlushTranslate();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isLive, tab, authModalMode, showQrModal, runtimeMode]);
 
   const activeTwoWayDirection: 'vi_to_foreign' | 'foreign_to_vi' =
     sourceLang === 'vi' ? 'vi_to_foreign' : 'foreign_to_vi';
@@ -1424,15 +1936,28 @@ const InterpreterWorkspace: React.FC = () => {
 
               <div className="live-actions-group">
                 {isLive ? (
-                  <button
-                    id="btn-stop-live"
-                    type="button"
-                    className="btn-primary-live btn-primary-live--stop"
-                    onClick={stopSession}
-                  >
-                    <span className="live-dot" />
-                    <Square size={14} /> Dừng phiên dịch
-                  </button>
+                  <>
+                    <button
+                      id="btn-stop-live"
+                      type="button"
+                      className="btn-primary-live btn-primary-live--stop"
+                      onClick={stopSession}
+                    >
+                      <span className="live-dot" />
+                      <Square size={14} /> Dừng phiên dịch
+                    </button>
+                    <button
+                      id="btn-flush-translate-now"
+                      type="button"
+                      className="btn btn--sm btn-flush-now"
+                      onClick={handleForceFlushTranslate}
+                      title="Chốt ngay đoạn âm thanh đang thu để dịch tức thì không cần chờ ngắt nghỉ (phím tắt: Space)"
+                    >
+                      <Zap size={14} />
+                      <span>Ngắt & Dịch ngay</span>
+                      <span className="kbd-hint">Space</span>
+                    </button>
+                  </>
                 ) : (
                   <button
                     id="btn-start-live"
@@ -1444,15 +1969,79 @@ const InterpreterWorkspace: React.FC = () => {
                   </button>
                 )}
 
-                <div className={`waveform ${isLive ? '' : 'waveform--idle'}`} aria-hidden="true">
-                  {waveBars.map((level, idx) => (
-                    <span
-                      key={idx}
-                      className="waveform-bar"
-                      style={{ height: `${Math.round(level * 28)}px` }}
+                <div
+                  className="waveform-wrap"
+                  title="Sóng âm Micro & vạch đỏ ngưỡng lọc ồn nền"
+                >
+                  <div className={`waveform ${isLive ? '' : 'waveform--idle'}`} aria-hidden="true">
+                    {waveBars.map((level, idx) => (
+                      <span
+                        key={idx}
+                        className="waveform-bar"
+                        style={{ height: `${Math.round(level * 28)}px` }}
+                      />
+                    ))}
+                  </div>
+                  <div className="waveform-threshold-line" aria-hidden="true">
+                    <div
+                      className={`waveform-threshold-fill ${
+                        audioMetrics?.speaking ? 'waveform-threshold-fill--active' : ''
+                      }`}
+                      style={{
+                        width: `${
+                          isLive
+                            ? Math.min(100, Math.round(((audioMetrics?.rms ?? 0) / 0.12) * 100))
+                            : 0
+                        }%`,
+                      }}
                     />
-                  ))}
+                    <div
+                      className="waveform-threshold-marker"
+                      style={{
+                        left: `${Math.min(
+                          95,
+                          Math.max(
+                            5,
+                            Math.round(
+                              ((audioMetrics?.threshold ??
+                                getNoiseSensitivityThresholds(noiseSensitivity).minOnsetRms) /
+                                0.12) *
+                                100
+                            )
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
                 </div>
+
+                <AudioPacePopover
+                  speechPacePreset={speechPacePreset}
+                  silencePauseMs={silencePauseMs}
+                  maxUtteranceMs={maxUtteranceMs}
+                  noiseSensitivity={noiseSensitivity}
+                  enableTts={enableTts}
+                  ttsRate={ttsRate}
+                  ttsVoice={ttsVoice}
+                  targetLang={targetLang}
+                  isLive={isLive}
+                  audioMetrics={audioMetrics}
+                  onChange={handleAudioConfigChange}
+                  onTestVoice={(sample) => {
+                    playerRef.current?.stopAll();
+                    playerRef.current?.speakText(sample, targetLang, ttsRate, ttsVoice);
+                  }}
+                />
+
+                <DisplayCustomizePopover
+                  prefs={displayPrefs}
+                  customPresets={customDisplayPresets}
+                  onChange={handleDisplayPrefsChange}
+                  onApplyPreset={handleApplyDisplayPreset}
+                  onSaveCustomPreset={handleSaveCustomPreset}
+                  onDeleteCustomPreset={handleDeleteCustomPreset}
+                  onOpenPresenterWindow={handleOpenPresenterWindow}
+                />
 
                 <button
                   type="button"
@@ -1475,170 +2064,374 @@ const InterpreterWorkspace: React.FC = () => {
               </div>
             </section>
 
-            <section className="stage-grid" aria-label="Khung phiên dịch song ngữ">
-              {/* Left: Source Language */}
-              <div className="transcript-panel">
-                <div className="panel-header panel-header--source">
-                  <span>
-                    Ngôn ngữ gốc ({LANGUAGES[sourceLang].nativeName})
-                  </span>
-                  <span className="panel-timer">{formatDuration(elapsedSec)}</span>
-                </div>
-                <div ref={sourceScrollRef} className="transcript-body">
-                  {segments.length === 0 && !partialText ? (
-                    <div className="transcript-empty">
-                      <Mic size={28} color="#94a3b8" />
-                      <h3>Chưa có tín hiệu giọng nói</h3>
-                      <p>
-                        Nhấn <strong>"Bắt đầu phiên dịch"</strong> để thu âm từ Micro / Bàn Mixer / Zoom, hoặc bấm <strong>"Dịch câu y khoa mẫu"</strong> bên dưới để xem thử ngay.
-                      </p>
-                    </div>
-                  ) : (
-                    <>
-                      {segments.map((seg) => (
-                        <article key={seg.id} className="segment-item">
-                          <p className="segment-source-text">
-                            {renderHighlightedMedicalText(
-                              seg.sourceText,
-                              seg.matchedTerms,
-                              'source',
-                              (t) => setSelectedTermId(t.termId)
-                            )}
-                          </p>
-                          <div className="segment-meta">
-                            <span className="segment-speaker-badge">#{seg.sequence}</span>
-                            <span>{new Date(seg.timestampMs).toTimeString().slice(0, 8)}</span>
-                            <span className="segment-live-pill">
-                              {LANGUAGES[seg.sourceLang].shortCode}
-                            </span>
-                            {seg.speakerLabel && (
-                              <span className="segment-speaker-badge">{seg.speakerLabel}</span>
-                            )}
-                          </div>
-                        </article>
-                      ))}
-                      {partialText?.sourceText && (
-                        <article className="segment-item segment-partial">
-                          <p className="segment-source-text">{partialText.sourceText}</p>
-                        </article>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
+            {(() => {
+              const orderedSegments =
+                displayPrefs.order === 'newest_top' ? [...segments].reverse() : segments;
+              const targetTextStyle: React.CSSProperties = {
+                fontSize: `${displayPrefs.cabinFontSizePx}px`,
+                lineHeight: displayPrefs.lineHeight,
+                fontWeight: displayPrefs.fontWeight === 'normal' ? 500 : 700,
+                textAlign: displayPrefs.textAlign,
+              };
+              const sourceTextStyle: React.CSSProperties = {
+                lineHeight: displayPrefs.lineHeight,
+                textAlign: displayPrefs.textAlign,
+              };
+              const panelColorClass = `transcript-panel--${displayPrefs.cabinColorPreset}`;
+              const bumpCabinFont = (delta: number) =>
+                handleDisplayPrefsChange({
+                  cabinFontSizePx: Math.max(
+                    CABIN_FONT_SIZE_MIN,
+                    Math.min(CABIN_FONT_SIZE_MAX, displayPrefs.cabinFontSizePx + delta)
+                  ),
+                  activePresetId: undefined,
+                });
 
-              {/* Center: Translated Vietnamese (Larger High-Readability Text) */}
-              <div className="transcript-panel">
-                <div className="panel-header panel-header--target">
-                  <span>Bản dịch {LANGUAGES[targetLang].nameVi}</span>
-                  <span className="panel-timer">
-                    {segments.length} đoạn · {settings?.fontSizePx ?? 26}px
-                  </span>
-                </div>
-                <div ref={targetScrollRef} className="transcript-body">
-                  {segments.length === 0 && !partialText ? (
-                    <div className="transcript-empty">
-                      <Sparkles size={28} color="#0d9488" />
-                      <h3>Bản dịch Y khoa sẽ hiển thị tại đây</h3>
-                      <p>
-                        Thuật ngữ thuộc bộ từ điển <strong>Nhi khoa & Hồi sức</strong> sẽ được tự động ưu tiên dịch chuẩn và tô sáng để bác sĩ dễ theo dõi.
-                      </p>
+              if (displayPrefs.layout === 'lower_third') {
+                const recent = segments.slice(-displayPrefs.ledMaxSegments);
+                const lowerOrdered =
+                  displayPrefs.order === 'newest_top' ? [...recent].reverse() : recent;
+                const isChroma = displayPrefs.lowerThirdBg === 'chroma_green';
+                return (
+                  <section
+                    className={`lower-third-stage ${isChroma ? 'lower-third-stage--chroma' : ''}`}
+                    aria-label="Thanh phụ đề Lower-Third"
+                  >
+                    <div className="lower-third-stage-bar">
+                      <span>
+                        <strong>Lower-Third · {LANGUAGES[sourceLang].shortCode} → {LANGUAGES[targetLang].shortCode}</strong>
+                        {' · '}
+                        {isChroma ? 'Nền Chroma Key (#00B140 cho OBS / Livestream)' : 'Nền tối mờ hội trường'}
+                      </span>
+                      <div className="panel-header-tools">
+                        <button
+                          type="button"
+                          className="panel-font-btn"
+                          onClick={() =>
+                            handleDisplayPrefsChange({
+                              lowerThirdBg: isChroma ? 'translucent_dark' : 'chroma_green',
+                              ...(isChroma ? {} : { ledColorPreset: 'chroma_green' }),
+                              activePresetId: undefined,
+                            })
+                          }
+                        >
+                          {isChroma ? 'Chuyển nền tối mờ' : 'Bật Chroma Key xanh lá'}
+                        </button>
+                        <button
+                          id="btn-cabin-font-dec"
+                          type="button"
+                          className="panel-font-btn"
+                          title="Giảm cỡ chữ"
+                          onClick={() => bumpCabinFont(-2)}
+                        >
+                          A-
+                        </button>
+                        <span className="panel-timer">{displayPrefs.cabinFontSizePx}px</span>
+                        <button
+                          id="btn-cabin-font-inc"
+                          type="button"
+                          className="panel-font-btn"
+                          title="Tăng cỡ chữ"
+                          onClick={() => bumpCabinFont(2)}
+                        >
+                          A+
+                        </button>
+                      </div>
                     </div>
-                  ) : (
-                    <>
-                      {segments.map((seg) => (
-                        <article key={seg.id} className="segment-item">
-                          <p
-                            className="segment-target-text"
-                            style={{ fontSize: `${settings?.fontSizePx ?? 26}px` }}
-                          >
-                            {renderHighlightedMedicalText(
-                              seg.translatedText,
-                              seg.matchedTerms,
-                              'target',
-                              (t) => setSelectedTermId(t.termId)
-                            )}
-                          </p>
-                          <div className="segment-meta">
-                            <span className="segment-speaker-badge">#{seg.sequence}</span>
-                            <span>{new Date(seg.timestampMs).toTimeString().slice(0, 8)}</span>
-                            <span className="segment-live-pill">
-                              {LANGUAGES[seg.sourceLang].shortCode} → {LANGUAGES[seg.targetLang].shortCode}
-                            </span>
-                          </div>
-                          {seg.matchedTerms.length > 0 && (
-                            <div className="term-chip-row">
-                              {seg.matchedTerms.map((m) => (
-                                <span
-                                  key={m.termId}
-                                  className="term-chip"
-                                  style={{ cursor: 'pointer' }}
-                                  onClick={() => setSelectedTermId(m.termId)}
-                                >
-                                  {m.abbreviation || m.sourceTerm} → {m.vietnameseTerm}
-                                </span>
-                              ))}
+
+                    <div className="lower-third-stage-dock">
+                      {lowerOrdered.length === 0 && !partialText ? (
+                        <div style={{ textAlign: displayPrefs.textAlign, opacity: 0.72, fontSize: 20 }}>
+                          Thanh phụ đề Lower-Third sẵn sàng — phụ đề dịch sẽ xuất hiện tại đây ({displayPrefs.ledMaxSegments} dòng gần nhất).
+                        </div>
+                      ) : (
+                        <>
+                          {displayPrefs.order === 'newest_top' && partialText?.translatedText && (
+                            <div style={{ ...targetTextStyle, color: '#ffffff', opacity: 0.82, fontStyle: 'italic' }}>
+                              {partialText.translatedText}
                             </div>
                           )}
-                        </article>
-                      ))}
-                      {partialText?.translatedText && (
-                        <article className="segment-item segment-partial">
-                          <p
-                            className="segment-target-text"
-                            style={{ fontSize: `${settings?.fontSizePx ?? 26}px` }}
-                          >
-                            {partialText.translatedText}
-                          </p>
-                        </article>
+                          {lowerOrdered.map((seg, idx) => (
+                            <div
+                              key={seg.id}
+                              style={{
+                                opacity:
+                                  (displayPrefs.order === 'newest_top' ? idx === 0 : idx === lowerOrdered.length - 1)
+                                    ? 1
+                                    : 0.68,
+                              }}
+                            >
+                              {displayPrefs.ledShowSource && seg.sourceText && (
+                                <p className="stacked-source-line" style={{ textAlign: displayPrefs.textAlign, color: '#cbd5e1' }}>
+                                  {seg.sourceText}
+                                </p>
+                              )}
+                              <p className="segment-target-text" style={{ ...targetTextStyle, color: '#ffffff' }}>
+                                {renderHighlightedMedicalText(
+                                  seg.translatedText,
+                                  seg.matchedTerms,
+                                  'target',
+                                  (t) => setSelectedTermId(t.termId)
+                                )}
+                              </p>
+                            </div>
+                          ))}
+                          {displayPrefs.order === 'newest_bottom' && partialText?.translatedText && (
+                            <div style={{ ...targetTextStyle, color: '#ffffff', opacity: 0.82, fontStyle: 'italic' }}>
+                              {partialText.translatedText}
+                            </div>
+                          )}
+                        </>
                       )}
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Right: Live Detected Medical Glossary Sidebar */}
-              <aside className="glossary-sidebar" aria-label="Thuật ngữ Y khoa đang áp dụng">
-                <div className="panel-header panel-header--glossary">
-                  <span>Từ điển Y khoa đang áp dụng</span>
-                  <span className="term-chip">{detectedTerms.length} phát hiện</span>
-                </div>
-                <div className="sidebar-search">
-                  <div className="search-input-wrap">
-                    <Search size={14} color="#64748b" />
-                    <input
-                      placeholder="Lọc thuật ngữ đã xuất hiện..."
-                      value={glossarySearch}
-                      onChange={(e) => setGlossarySearch(e.target.value)}
-                    />
-                  </div>
-                </div>
-                <div className="glossary-card-list">
-                  {detectedTerms.length === 0 ? (
-                    <div style={{ padding: '18px 8px', fontSize: 13, color: 'var(--ink-muted)', lineHeight: 1.55 }}>
-                      Khi diễn giả nhắc tới các thuật ngữ Y khoa trong bộ từ điển ({enabledTermCount} từ đang bật), thẻ giải nghĩa nhanh sẽ xuất hiện tự động tại đây.
                     </div>
-                  ) : (
-                    detectedTerms.map((term) => (
-                      <div
-                        key={term.termId}
-                        className={`glossary-hit-card ${
-                          selectedTermId === term.termId ? 'glossary-hit-card--selected' : ''
-                        }`}
-                        onClick={() => setSelectedTermId(term.termId)}
-                      >
-                        <p className="glossary-hit-source">
-                          {term.sourceTerm}
-                          {term.abbreviation ? ` (${term.abbreviation})` : ''}
-                        </p>
-                        <p className="glossary-hit-target">→ {term.vietnameseTerm}</p>
-                        {term.notes && <p className="glossary-hit-note">{term.notes}</p>}
+                  </section>
+                );
+              }
+
+              const showSourcePanel =
+                displayPrefs.layout === 'three_col' || displayPrefs.layout === 'two_col';
+              const showGlossarySidebar = displayPrefs.layout === 'three_col';
+              const isStacked = displayPrefs.layout === 'stacked_bilingual';
+
+              return (
+                <section
+                  className={`stage-grid stage-grid--${displayPrefs.layout}`}
+                  aria-label="Khung phiên dịch song ngữ"
+                >
+                  {/* Left: Source Language */}
+                  {showSourcePanel && (
+                    <div className="transcript-panel">
+                      <div className="panel-header panel-header--source">
+                        <span>
+                          Ngôn ngữ gốc ({LANGUAGES[sourceLang].nativeName})
+                        </span>
+                        <span className="panel-timer">{formatDuration(elapsedSec)}</span>
                       </div>
-                    ))
+                      <div ref={sourceScrollRef} className="transcript-body">
+                        {segments.length === 0 && !partialText ? (
+                          <div className="transcript-empty">
+                            <Mic size={28} color="#94a3b8" />
+                            <h3>Chưa có tín hiệu giọng nói</h3>
+                            <p>
+                              Nhấn <strong>"Bắt đầu phiên dịch"</strong> để thu âm từ Micro / Bàn Mixer / Zoom, hoặc bấm <strong>"Dịch câu y khoa mẫu"</strong> bên dưới để xem thử ngay.
+                            </p>
+                          </div>
+                        ) : (
+                          <>
+                            {displayPrefs.order === 'newest_top' && partialText?.sourceText && (
+                              <article className="segment-item segment-partial">
+                                <p className="segment-source-text" style={sourceTextStyle}>
+                                  {partialText.sourceText}
+                                </p>
+                              </article>
+                            )}
+                            {orderedSegments.map((seg) => (
+                              <article key={seg.id} className="segment-item">
+                                <p className="segment-source-text" style={sourceTextStyle}>
+                                  {renderHighlightedMedicalText(
+                                    seg.sourceText,
+                                    seg.matchedTerms,
+                                    'source',
+                                    (t) => setSelectedTermId(t.termId)
+                                  )}
+                                </p>
+                                <div className="segment-meta">
+                                  <span className="segment-speaker-badge">#{seg.sequence}</span>
+                                  <span>{new Date(seg.timestampMs).toTimeString().slice(0, 8)}</span>
+                                  <span className="segment-live-pill">
+                                    {LANGUAGES[seg.sourceLang].shortCode}
+                                  </span>
+                                  {seg.speakerLabel && (
+                                    <span className="segment-speaker-badge">{seg.speakerLabel}</span>
+                                  )}
+                                </div>
+                              </article>
+                            ))}
+                            {displayPrefs.order === 'newest_bottom' && partialText?.sourceText && (
+                              <article className="segment-item segment-partial">
+                                <p className="segment-source-text" style={sourceTextStyle}>
+                                  {partialText.sourceText}
+                                </p>
+                              </article>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
                   )}
-                </div>
-              </aside>
-            </section>
+
+                  {/* Center / Main: Translated Output (High-Readability Text with instant A-/A+) */}
+                  <div className={`transcript-panel ${panelColorClass}`}>
+                    <div className="panel-header panel-header--target">
+                      <span>
+                        {isStacked
+                          ? `Song ngữ xếp dọc (${LANGUAGES[sourceLang].shortCode} → ${LANGUAGES[targetLang].nameVi})`
+                          : `Bản dịch ${LANGUAGES[targetLang].nameVi}`}
+                      </span>
+                      <div className="panel-header-tools">
+                        <span className="panel-timer">
+                          {segments.length} đoạn
+                          {!showSourcePanel ? ` · ${formatDuration(elapsedSec)}` : ''}
+                        </span>
+                        <button
+                          id="btn-cabin-font-dec"
+                          type="button"
+                          className="panel-font-btn"
+                          title="Thu nhỏ chữ bản dịch (A-)"
+                          onClick={() => bumpCabinFont(-2)}
+                        >
+                          A-
+                        </button>
+                        <span className="panel-timer">{displayPrefs.cabinFontSizePx}px</span>
+                        <button
+                          id="btn-cabin-font-inc"
+                          type="button"
+                          className="panel-font-btn"
+                          title="Phóng to chữ bản dịch (A+)"
+                          onClick={() => bumpCabinFont(2)}
+                        >
+                          A+
+                        </button>
+                      </div>
+                    </div>
+                    <div ref={targetScrollRef} className="transcript-body">
+                      {segments.length === 0 && !partialText ? (
+                        <div className="transcript-empty">
+                          <Sparkles size={28} color="#0d9488" />
+                          <h3>Bản dịch Y khoa sẽ hiển thị tại đây</h3>
+                          <p>
+                            Thuật ngữ thuộc bộ từ điển <strong>Nhi khoa & Hồi sức</strong> sẽ được tự động ưu tiên dịch chuẩn và tô sáng để bác sĩ dễ theo dõi.
+                          </p>
+                        </div>
+                      ) : (
+                        <>
+                          {displayPrefs.order === 'newest_top' &&
+                            (partialText?.translatedText || (isStacked && partialText?.sourceText)) && (
+                              <article className="segment-item segment-partial">
+                                {isStacked && partialText?.sourceText && (
+                                  <p className="stacked-source-line" style={sourceTextStyle}>
+                                    {partialText.sourceText}
+                                  </p>
+                                )}
+                                {partialText?.translatedText && (
+                                  <p className="segment-target-text" style={targetTextStyle}>
+                                    {partialText.translatedText}
+                                  </p>
+                                )}
+                              </article>
+                            )}
+                          {orderedSegments.map((seg) => (
+                            <article key={seg.id} className="segment-item">
+                              {isStacked && seg.sourceText && (
+                                <p className="stacked-source-line" style={sourceTextStyle}>
+                                  {renderHighlightedMedicalText(
+                                    seg.sourceText,
+                                    seg.matchedTerms,
+                                    'source',
+                                    (t) => setSelectedTermId(t.termId)
+                                  )}
+                                </p>
+                              )}
+                              <p className="segment-target-text" style={targetTextStyle}>
+                                {renderHighlightedMedicalText(
+                                  seg.translatedText,
+                                  seg.matchedTerms,
+                                  'target',
+                                  (t) => setSelectedTermId(t.termId)
+                                )}
+                              </p>
+                              <div className="segment-meta">
+                                <span className="segment-speaker-badge">#{seg.sequence}</span>
+                                <span>{new Date(seg.timestampMs).toTimeString().slice(0, 8)}</span>
+                                <span className="segment-live-pill">
+                                  {LANGUAGES[seg.sourceLang].shortCode} → {LANGUAGES[seg.targetLang].shortCode}
+                                </span>
+                                {seg.speakerLabel && (
+                                  <span className="segment-speaker-badge">{seg.speakerLabel}</span>
+                                )}
+                              </div>
+                              {seg.matchedTerms.length > 0 && (
+                                <div className="term-chip-row">
+                                  {seg.matchedTerms.map((m) => (
+                                    <span
+                                      key={m.termId}
+                                      className="term-chip"
+                                      style={{ cursor: 'pointer' }}
+                                      onClick={() => setSelectedTermId(m.termId)}
+                                    >
+                                      {m.abbreviation || m.sourceTerm} → {m.vietnameseTerm}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </article>
+                          ))}
+                          {displayPrefs.order === 'newest_bottom' &&
+                            (partialText?.translatedText || (isStacked && partialText?.sourceText)) && (
+                              <article className="segment-item segment-partial">
+                                {isStacked && partialText?.sourceText && (
+                                  <p className="stacked-source-line" style={sourceTextStyle}>
+                                    {partialText.sourceText}
+                                  </p>
+                                )}
+                                {partialText?.translatedText && (
+                                  <p className="segment-target-text" style={targetTextStyle}>
+                                    {partialText.translatedText}
+                                  </p>
+                                )}
+                              </article>
+                            )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Right: Live Detected Medical Glossary Sidebar */}
+                  {showGlossarySidebar && (
+                    <aside className="glossary-sidebar" aria-label="Thuật ngữ Y khoa đang áp dụng">
+                      <div className="panel-header panel-header--glossary">
+                        <span>Từ điển Y khoa đang áp dụng</span>
+                        <span className="term-chip">{detectedTerms.length} phát hiện</span>
+                      </div>
+                      <div className="sidebar-search">
+                        <div className="search-input-wrap">
+                          <Search size={14} color="#64748b" />
+                          <input
+                            placeholder="Lọc thuật ngữ đã xuất hiện..."
+                            value={glossarySearch}
+                            onChange={(e) => setGlossarySearch(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div className="glossary-card-list">
+                        {detectedTerms.length === 0 ? (
+                          <div style={{ padding: '18px 8px', fontSize: 13, color: 'var(--ink-muted)', lineHeight: 1.55 }}>
+                            Khi diễn giả nhắc tới các thuật ngữ Y khoa trong bộ từ điển ({enabledTermCount} từ đang bật), thẻ giải nghĩa nhanh sẽ xuất hiện tự động tại đây.
+                          </div>
+                        ) : (
+                          detectedTerms.map((term) => (
+                            <div
+                              key={term.termId}
+                              className={`glossary-hit-card ${
+                                selectedTermId === term.termId ? 'glossary-hit-card--selected' : ''
+                              }`}
+                              onClick={() => setSelectedTermId(term.termId)}
+                            >
+                              <p className="glossary-hit-source">
+                                {term.sourceTerm}
+                                {term.abbreviation ? ` (${term.abbreviation})` : ''}
+                              </p>
+                              <p className="glossary-hit-target">→ {term.vietnameseTerm}</p>
+                              {term.notes && <p className="glossary-hit-note">{term.notes}</p>}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </aside>
+                  )}
+                </section>
+              );
+            })()}
 
             {/* Quick text input & instant medical conference demo */}
             <form className="quick-input-bar" onSubmit={handleQuickSubmit}>
@@ -1679,6 +2472,16 @@ const InterpreterWorkspace: React.FC = () => {
                   onClick={() => setShowLed(true)}
                 >
                   <Maximize2 size={15} /> Phóng to màn hình chiếu LED
+                </button>
+
+                <button
+                  id="btn-open-presenter-window"
+                  type="button"
+                  className="btn"
+                  onClick={handleOpenPresenterWindow}
+                  title="Mở cửa sổ trình chiếu độc lập để kéo sang màn hình thứ 2 / Máy chiếu / TV HDMI"
+                >
+                  <ExternalLink size={15} /> Mở màn hình chiếu rời
                 </button>
 
                 <button
@@ -1740,7 +2543,9 @@ const InterpreterWorkspace: React.FC = () => {
             onSendManualTurn={(txt, src, dst, label) => void sendTextTurn(txt, src, dst, label)}
             segments={segments}
             partialText={partialText}
-            onSpeakText={(txt, lang) => playerRef.current?.speakText(txt, lang, settings?.ttsRate ?? 1)}
+            onSpeakText={(txt, lang) =>
+              playerRef.current?.speakText(txt, lang, ttsRateRef.current, ttsVoiceRef.current)
+            }
             onSelectTerm={(t) => setSelectedTermId(t.termId)}
           />
         )}
@@ -1760,7 +2565,10 @@ const InterpreterWorkspace: React.FC = () => {
           <AdminView
             currentUser={currentUser}
             settings={settings}
-            onSettingsUpdated={setSettings}
+            onSettingsUpdated={(next) => {
+              setSettings(next);
+              syncAudioStateFromSettings(next);
+            }}
             onGlossaryChanged={() => void loadInitialData()}
           />
         )}
@@ -1770,7 +2578,10 @@ const InterpreterWorkspace: React.FC = () => {
             settings={settings}
             currentUser={currentUser}
             onOpenLogin={() => setAuthModalMode(needsAdminSetup ? 'setup_admin' : 'login')}
-            onUpdated={setSettings}
+            onUpdated={(next) => {
+              setSettings(next);
+              syncAudioStateFromSettings(next);
+            }}
           />
         )}
       </main>
@@ -1782,7 +2593,8 @@ const InterpreterWorkspace: React.FC = () => {
           segments={segments}
           partialText={partialText}
           roomCode={roomCode}
-          initialTheme={settings?.ledTheme ?? 'dark'}
+          displayPrefs={displayPrefs}
+          onUpdateDisplayPrefs={handleDisplayPrefsChange}
           onOpenQr={() => setShowQrModal(true)}
           onClose={() => setShowLed(false)}
         />

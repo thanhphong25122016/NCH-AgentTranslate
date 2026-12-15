@@ -12,221 +12,27 @@ import {
   TextRun,
   WidthType,
 } from 'docx';
-import { readSheet, type CellValue } from 'read-excel-file/node';
+import { readSheet } from 'read-excel-file/node';
 import writeXlsxFile, { type Row as WriteExcelRow } from 'write-excel-file/node';
 import {
+  cellValueToString,
+  GLOSSARY_EXCEL_HEADERS,
+  GLOSSARY_TEMPLATE_ROWS,
   LANGUAGES,
-  MAX_GLOSSARY_ABBR_LENGTH,
-  MAX_GLOSSARY_CELL_LENGTH,
   MAX_GLOSSARY_COLS,
-  MAX_GLOSSARY_FILE_BYTES,
   MAX_GLOSSARY_ROWS,
   neutralizeSpreadsheetFormula,
-  sanitizeImportedSpreadsheetCell,
+  parseCsvMatrix,
+  parseGlossaryMatrix,
+  validateGlossaryFileEnvelope,
   type ConferenceSession,
   type ForeignLanguageCode,
   type GlossaryTerm,
+  type ParsedGlossaryRow,
   type TranscriptSegment,
 } from '@nch/shared';
 
-const MAX_ZIP_ENTRIES = 200;
-const MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES = 15 * 1024 * 1024;
-const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 30 * 1024 * 1024;
-const MAX_ZIP_COMPRESSION_RATIO = 100;
-
-function normalizeLanguageCode(raw: string): ForeignLanguageCode | null {
-  const clean = raw.trim().toLowerCase();
-  if (['en', 'eng', 'english', 'anh', 'tiếng anh', 'tieng anh'].includes(clean)) return 'en';
-  if (['fr', 'fra', 'french', 'pháp', 'phap', 'tiếng pháp', 'tieng phap'].includes(clean)) return 'fr';
-  if (['zh', 'cn', 'chinese', 'trung', 'trung quốc', 'tiếng trung', 'tieng trung'].includes(clean)) return 'zh';
-  if (['ja', 'jp', 'japanese', 'nhật', 'nhat', 'nhật bản', 'tiếng nhật', 'tieng nhat'].includes(clean)) return 'ja';
-  return null;
-}
-
-function isZipSignature(buf: Buffer): boolean {
-  return (
-    buf.length >= 4 &&
-    buf[0] === 0x50 &&
-    buf[1] === 0x4b &&
-    buf[2] === 0x03 &&
-    buf[3] === 0x04
-  );
-}
-
-function isLegacyOle2Signature(buf: Buffer): boolean {
-  return (
-    buf.length >= 8 &&
-    buf[0] === 0xd0 &&
-    buf[1] === 0xcf &&
-    buf[2] === 0x11 &&
-    buf[3] === 0xe0 &&
-    buf[4] === 0xa1 &&
-    buf[5] === 0xb1 &&
-    buf[6] === 0x1a &&
-    buf[7] === 0xe1
-  );
-}
-
-/**
- * Inspects the ZIP Central Directory of an .xlsx buffer before decompression
- * to block ZIP bombs (excessive entry count, uncompressed size, or ratio) and Zip Slip paths.
- */
-function validateXlsxZipSafety(buffer: Buffer): void {
-  const minEocdOffset = Math.max(0, buffer.length - 65557);
-  let eocdOffset = -1;
-  for (let i = buffer.length - 22; i >= minEocdOffset; i--) {
-    if (buffer.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
-    }
-  }
-  if (eocdOffset < 0) {
-    throw new Error('File Excel (.xlsx) không hợp lệ hoặc bị hỏng cấu trúc lưu trữ.');
-  }
-
-  const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
-  const cdSize = buffer.readUInt32LE(eocdOffset + 12);
-  const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
-
-  if (totalEntries === 0 || totalEntries > MAX_ZIP_ENTRIES) {
-    throw new Error(
-      `File Excel (.xlsx) có cấu trúc bất thường (${totalEntries} mục nén, giới hạn an toàn ${MAX_ZIP_ENTRIES}).`
-    );
-  }
-  if (cdOffset + cdSize > buffer.length) {
-    throw new Error('File Excel (.xlsx) bị hỏng cấu trúc mục lục nén.');
-  }
-
-  let cursor = cdOffset;
-  let totalUncompressed = 0;
-  let totalCompressed = 0;
-
-  for (let idx = 0; idx < totalEntries; idx++) {
-    if (cursor + 46 > buffer.length || buffer.readUInt32LE(cursor) !== 0x02014b50) {
-      throw new Error('File Excel (.xlsx) có bản ghi nén không hợp lệ.');
-    }
-    const compressedSize = buffer.readUInt32LE(cursor + 20);
-    const uncompressedSize = buffer.readUInt32LE(cursor + 24);
-    const nameLen = buffer.readUInt16LE(cursor + 28);
-    const extraLen = buffer.readUInt16LE(cursor + 30);
-    const commentLen = buffer.readUInt16LE(cursor + 32);
-
-    const nameEnd = cursor + 46 + nameLen;
-    if (nameEnd > buffer.length) {
-      throw new Error('File Excel (.xlsx) bị lỗi độ dài tên mục nén.');
-    }
-    const entryName = buffer.subarray(cursor + 46, nameEnd).toString('utf8');
-    if (
-      entryName.includes('..') ||
-      entryName.startsWith('/') ||
-      entryName.startsWith('\\') ||
-      entryName.includes('\0')
-    ) {
-      throw new Error('File Excel (.xlsx) chứa đường dẫn nội bộ không an toàn.');
-    }
-
-    if (uncompressedSize > MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES) {
-      throw new Error('File Excel (.xlsx) vượt quá kích thước giải nén an toàn cho phép.');
-    }
-    totalUncompressed += uncompressedSize;
-    totalCompressed += compressedSize;
-    if (totalUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
-      throw new Error('File Excel (.xlsx) vượt quá tổng dung lượng giải nén an toàn cho phép.');
-    }
-
-    cursor = nameEnd + extraLen + commentLen;
-  }
-
-  if (
-    totalUncompressed > 1024 * 1024 &&
-    totalCompressed > 0 &&
-    totalUncompressed / totalCompressed > MAX_ZIP_COMPRESSION_RATIO
-  ) {
-    throw new Error('File Excel (.xlsx) có tỷ lệ nén bất thường, bị chặn để bảo vệ máy chủ.');
-  }
-}
-
-function cellValueToString(val: CellValue | null | undefined): string {
-  if (val === null || val === undefined) return '';
-  if (val instanceof Date) return val.toISOString();
-  return String(val);
-}
-
-/**
- * RFC 4180 compliant CSV parser supporting UTF-8 BOM, quoted fields (with embedded commas/newlines),
- * and comma or semicolon delimiters, with strict row and column limits.
- */
-function parseCsvMatrix(csvText: string): string[][] {
-  const text = csvText.replace(/^\uFEFF/, '');
-  const firstLine = text.split(/\r?\n/, 1)[0] ?? '';
-  const commaCount = (firstLine.match(/,/g) ?? []).length;
-  const semiCount = (firstLine.match(/;/g) ?? []).length;
-  const delimiter = semiCount > commaCount ? ';' : ',';
-
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = '';
-  let inQuotes = false;
-
-  const pushCell = () => {
-    if (row.length < MAX_GLOSSARY_COLS) {
-      row.push(cell);
-    }
-    cell = '';
-  };
-
-  const pushRow = () => {
-    pushCell();
-    if (row.some((c) => c.trim().length > 0)) {
-      rows.push(row);
-      if (rows.length > MAX_GLOSSARY_ROWS + 1) {
-        throw new Error(
-          `File vượt quá giới hạn tối đa ${MAX_GLOSSARY_ROWS} dòng thuật ngữ mỗi lần nhập. Vui lòng chia nhỏ file.`
-        );
-      }
-    }
-    row = [];
-  };
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inQuotes) {
-      if (ch === '"' && text[i + 1] === '"') {
-        cell += '"';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        cell += ch;
-      }
-    } else if (ch === '"' && cell.length === 0) {
-      inQuotes = true;
-    } else if (ch === delimiter) {
-      pushCell();
-    } else if (ch === '\r') {
-      if (text[i + 1] === '\n') i++;
-      pushRow();
-    } else if (ch === '\n') {
-      pushRow();
-    } else {
-      cell += ch;
-    }
-  }
-
-  if (cell.length > 0 || row.length > 0) {
-    pushRow();
-  }
-
-  return rows;
-}
-
-export interface ParsedGlossaryRow {
-  language: ForeignLanguageCode;
-  sourceTerm: string;
-  vietnameseTerm: string;
-  abbreviation?: string;
-  notes?: string;
-}
+export type { ParsedGlossaryRow } from '@nch/shared';
 
 /**
  * Safely parses an uploaded .xlsx or .csv buffer into structured medical glossary rows.
@@ -237,27 +43,11 @@ export async function parseGlossarySpreadsheet(
   defaultLanguage: ForeignLanguageCode = 'en',
   filename?: string
 ): Promise<ParsedGlossaryRow[]> {
-  if (!buffer || buffer.length === 0) {
-    throw new Error('File tải lên trống, không có dữ liệu thuật ngữ.');
-  }
-  if (buffer.length > MAX_GLOSSARY_FILE_BYTES) {
-    throw new Error(
-      `File từ điển vượt quá giới hạn dung lượng an toàn (tối đa ${Math.round(
-        MAX_GLOSSARY_FILE_BYTES / (1024 * 1024)
-      )} MB).`
-    );
-  }
-
-  const lowerName = (filename ?? '').trim().toLowerCase();
-  if (lowerName.endsWith('.xls') || isLegacyOle2Signature(buffer)) {
-    throw new Error(
-      'Định dạng Excel cũ (.xls) không được hỗ trợ để đảm bảo an toàn bảo mật. Vui lòng lưu lại dưới dạng Excel (.xlsx) hoặc CSV (UTF-8).'
-    );
-  }
+  const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  const kind = validateGlossaryFileEnvelope(bytes, filename);
 
   let matrix: string[][];
-  if (isZipSignature(buffer)) {
-    validateXlsxZipSafety(buffer);
+  if (kind === 'xlsx') {
     const rawRows = await readSheet(buffer, 1, { worker: false });
     if (rawRows.length > MAX_GLOSSARY_ROWS + 1) {
       throw new Error(
@@ -266,97 +56,15 @@ export async function parseGlossarySpreadsheet(
     }
     matrix = rawRows.map((r) => r.slice(0, MAX_GLOSSARY_COLS).map(cellValueToString));
   } else {
-    if (lowerName.endsWith('.xlsx')) {
-      throw new Error('File .xlsx không đúng định dạng Excel hợp lệ hoặc đã bị hỏng.');
-    }
-    if (buffer.includes(0x00)) {
-      throw new Error('File tải lên không phải định dạng Excel (.xlsx) hoặc CSV (UTF-8) hợp lệ.');
-    }
     matrix = parseCsvMatrix(buffer.toString('utf8'));
   }
 
-  if (matrix.length < 2) return [];
-
-  const headerRow = matrix[0].slice(0, MAX_GLOSSARY_COLS).map((h) => h.trim().toLowerCase());
-  const dataRows = matrix.slice(1).filter((r) => r.some((c) => c.trim().length > 0));
-  if (dataRows.length > MAX_GLOSSARY_ROWS) {
-    throw new Error(
-      `File vượt quá giới hạn tối đa ${MAX_GLOSSARY_ROWS} dòng thuật ngữ mỗi lần nhập. Vui lòng chia nhỏ file.`
-    );
-  }
-
-  const findCol = (candidates: string[]): number =>
-    headerRow.findIndex((h) => candidates.some((c) => h === c || h.includes(c)));
-
-  const langIdx = findCol(['language', 'lang', 'ngôn ngữ', 'ngon ngu', 'mã ngôn ngữ']);
-  const sourceIdx = findCol([
-    'sourceterm',
-    'source_term',
-    'source',
-    'thuật ngữ gốc',
-    'thuat ngu goc',
-    'từ gốc',
-    'term',
-  ]);
-  const viIdx = findCol([
-    'vietnameseterm',
-    'vietnamese_term',
-    'vietnamese',
-    'tiếng việt',
-    'tieng viet',
-    'nghĩa tiếng việt',
-    'bản dịch',
-    'translation',
-  ]);
-  const abbrIdx = findCol(['abbreviation', 'abbr', 'viết tắt', 'viet tat']);
-  const notesIdx = findCol(['notes', 'note', 'ghi chú', 'ghi chu', 'chú thích', 'mô tả']);
-
-  if (sourceIdx < 0 || viIdx < 0) {
-    return [];
-  }
-
-  const results: ParsedGlossaryRow[] = [];
-
-  for (const row of dataRows) {
-    const langRaw =
-      langIdx >= 0
-        ? sanitizeImportedSpreadsheetCell(row[langIdx] ?? '', 64)
-        : '';
-    const sourceTerm = sanitizeImportedSpreadsheetCell(
-      row[sourceIdx] ?? '',
-      MAX_GLOSSARY_CELL_LENGTH
-    );
-    const vietnameseTerm = sanitizeImportedSpreadsheetCell(
-      row[viIdx] ?? '',
-      MAX_GLOSSARY_CELL_LENGTH
-    );
-    const abbreviation =
-      abbrIdx >= 0
-        ? sanitizeImportedSpreadsheetCell(row[abbrIdx] ?? '', MAX_GLOSSARY_ABBR_LENGTH)
-        : '';
-    const notes =
-      notesIdx >= 0
-        ? sanitizeImportedSpreadsheetCell(row[notesIdx] ?? '', MAX_GLOSSARY_CELL_LENGTH)
-        : '';
-
-    if (!sourceTerm || !vietnameseTerm) continue;
-
-    const language = (langRaw ? normalizeLanguageCode(langRaw) : null) ?? defaultLanguage;
-    results.push({
-      language,
-      sourceTerm,
-      vietnameseTerm,
-      abbreviation: abbreviation || undefined,
-      notes: notes || undefined,
-    });
-  }
-
-  return results;
+  return parseGlossaryMatrix(matrix, defaultLanguage);
 }
 
 function buildSafeGlossaryWorkbook(
   sheetName: string,
-  rows: Array<{
+  rows: ReadonlyArray<{
     language: string;
     sourceTerm: string;
     vietnameseTerm: string;
@@ -371,13 +79,7 @@ function buildSafeGlossaryWorkbook(
   };
 
   const sheetData: WriteExcelRow[] = [
-    [
-      { type: String, value: 'Ngôn ngữ (en/fr/zh/ja)', ...headerStyle },
-      { type: String, value: 'Thuật ngữ gốc', ...headerStyle },
-      { type: String, value: 'Bản dịch Tiếng Việt', ...headerStyle },
-      { type: String, value: 'Viết tắt', ...headerStyle },
-      { type: String, value: 'Ghi chú lâm sàng', ...headerStyle },
-    ],
+    GLOSSARY_EXCEL_HEADERS.map((label) => ({ type: String, value: label, ...headerStyle })),
     ...rows.map(
       (r): WriteExcelRow => [
         { type: String, value: neutralizeSpreadsheetFormula(r.language) },
@@ -409,36 +111,7 @@ export async function buildGlossaryExcelBuffer(terms: GlossaryTerm[]): Promise<B
 }
 
 export async function buildGlossaryTemplateBuffer(): Promise<Buffer> {
-  return buildSafeGlossaryWorkbook('Mau_TuDien_YKhoa', [
-    {
-      language: 'en',
-      sourceTerm: 'Tetralogy of Fallot',
-      vietnameseTerm: 'Tứ chứng Fallot',
-      abbreviation: 'TOF',
-      notes: 'Bệnh tim bẩm sinh tím thường gặp ở trẻ em',
-    },
-    {
-      language: 'fr',
-      sourceTerm: 'Réanimation pédiatrique',
-      vietnameseTerm: 'Hồi sức tích cực Nhi khoa (PICU)',
-      abbreviation: 'PICU',
-      notes: 'Khoa hồi sức nhi',
-    },
-    {
-      language: 'zh',
-      sourceTerm: '体外膜肺氧合',
-      vietnameseTerm: 'Trao đổi oxy qua màng ngoài cơ thể (ECMO)',
-      abbreviation: 'ECMO',
-      notes: 'Hỗ trợ tim phổi nhân tạo',
-    },
-    {
-      language: 'ja',
-      sourceTerm: '川崎病',
-      vietnameseTerm: 'Bệnh Kawasaki',
-      abbreviation: '',
-      notes: 'Viêm mạch máu hệ thống cấp ở trẻ em',
-    },
-  ]);
+  return buildSafeGlossaryWorkbook('Mau_TuDien_YKhoa', GLOSSARY_TEMPLATE_ROWS);
 }
 
 function formatClock(ms: number): string {

@@ -2,9 +2,13 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
   AI_PROVIDER_CATALOG,
+  clampSpeechTimingConfig,
+  DEFAULT_DISPLAY_PREFERENCES,
   hasThirdPartyGatewayConfig,
   normalizeClaudeModel,
+  normalizeDisplayPreferences,
   normalizeGeminiModel,
+  sanitizeCustomDisplayPresets,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
   validatePasswordPolicy,
@@ -17,6 +21,8 @@ import {
   type AuthSessionResponse,
   type ConferenceSession,
   type ContributionStatus,
+  type DisplayPreferences,
+  type DisplayPreset,
   type ForeignLanguageCode,
   type GlossaryCategory,
   type GlossaryContribution,
@@ -24,9 +30,11 @@ import {
   type LanguageCode,
   type ManagedApiKey,
   type MatchedGlossaryTerm,
+  type NoiseSensitivity,
   type ProviderConfigStatus,
   type ProviderPoolCount,
   type SessionMode,
+  type SpeechPacePreset,
   type TranscriptSegment,
   type UserAccount,
   type UserRole,
@@ -94,8 +102,14 @@ interface StoredSettingsDoc {
   enableTts: boolean;
   ttsVoice: string;
   ttsRate: number;
+  speechPacePreset: SpeechPacePreset;
+  silencePauseMs: number;
+  maxUtteranceMs: number;
+  noiseSensitivity: NoiseSensitivity;
   fontSizePx: number;
   ledTheme: 'dark' | 'light';
+  displayPrefs: DisplayPreferences;
+  customDisplayPresets: DisplayPreset[];
   saveHistoryLocally: boolean;
   allowClientKeyOverride: boolean;
   providers: Record<AIProviderId, StoredProviderSecret>;
@@ -135,8 +149,14 @@ function defaultSettingsDoc(): StoredSettingsDoc {
     enableTts: false,
     ttsVoice: 'default',
     ttsRate: 1.0,
+    speechPacePreset: 'balanced',
+    silencePauseMs: 1050,
+    maxUtteranceMs: 13000,
+    noiseSensitivity: 'normal',
     fontSizePx: 26,
     ledTheme: 'dark',
+    displayPrefs: { ...DEFAULT_DISPLAY_PREFERENCES },
+    customDisplayPresets: [],
     saveHistoryLocally: true,
     allowClientKeyOverride: true,
     providers,
@@ -778,9 +798,30 @@ export class TranslateDatabase {
       mergedProviders.claude.model = mergedProviders.claude.baseUrl?.trim()
         ? mergedProviders.claude.model
         : normalizeClaudeModel(mergedProviders.claude.model);
+      const timing = clampSpeechTimingConfig({
+        speechPacePreset: parsed.speechPacePreset ?? defaults.speechPacePreset,
+        silencePauseMs: parsed.silencePauseMs ?? defaults.silencePauseMs,
+        maxUtteranceMs: parsed.maxUtteranceMs ?? defaults.maxUtteranceMs,
+        noiseSensitivity: parsed.noiseSensitivity ?? defaults.noiseSensitivity,
+        ttsRate: parsed.ttsRate ?? defaults.ttsRate,
+      });
+      const displayPrefs = normalizeDisplayPreferences(parsed.displayPrefs, {
+        fontSizePx: parsed.fontSizePx ?? defaults.fontSizePx,
+        ledTheme: parsed.ledTheme ?? defaults.ledTheme,
+      });
+      const customDisplayPresets = sanitizeCustomDisplayPresets(parsed.customDisplayPresets);
       return {
         ...defaults,
         ...parsed,
+        speechPacePreset: timing.speechPacePreset,
+        silencePauseMs: timing.silencePauseMs,
+        maxUtteranceMs: timing.maxUtteranceMs,
+        noiseSensitivity: timing.noiseSensitivity,
+        ttsRate: timing.ttsRate,
+        fontSizePx: displayPrefs.cabinFontSizePx,
+        ledTheme: displayPrefs.ledColorPreset === 'light_ink' ? 'light' : 'dark',
+        displayPrefs,
+        customDisplayPresets,
         providers: mergedProviders,
       };
     } catch {
@@ -1379,8 +1420,14 @@ export class TranslateDatabase {
       enableTts: doc.enableTts,
       ttsVoice: doc.ttsVoice,
       ttsRate: doc.ttsRate,
+      speechPacePreset: doc.speechPacePreset,
+      silencePauseMs: doc.silencePauseMs,
+      maxUtteranceMs: doc.maxUtteranceMs,
+      noiseSensitivity: doc.noiseSensitivity,
       fontSizePx: doc.fontSizePx,
       ledTheme: doc.ledTheme,
+      displayPrefs: doc.displayPrefs,
+      customDisplayPresets: doc.customDisplayPresets,
       saveHistoryLocally: doc.saveHistoryLocally,
       allowClientKeyOverride: doc.allowClientKeyOverride,
       providers,
@@ -1397,8 +1444,14 @@ export class TranslateDatabase {
       enableTts?: boolean;
       ttsVoice?: string;
       ttsRate?: number;
+      speechPacePreset?: SpeechPacePreset;
+      silencePauseMs?: number;
+      maxUtteranceMs?: number;
+      noiseSensitivity?: NoiseSensitivity;
       fontSizePx?: number;
       ledTheme?: 'dark' | 'light';
+      displayPrefs?: Partial<DisplayPreferences>;
+      customDisplayPresets?: DisplayPreset[];
       saveHistoryLocally?: boolean;
       allowClientKeyOverride?: boolean;
       providerUpdates?: Partial<
@@ -1423,10 +1476,53 @@ export class TranslateDatabase {
     if (patch.translationProvider) doc.translationProvider = patch.translationProvider;
     if (patch.summaryProvider) doc.summaryProvider = patch.summaryProvider;
     if (typeof patch.enableTts === 'boolean') doc.enableTts = patch.enableTts;
-    if (typeof patch.ttsVoice === 'string') doc.ttsVoice = patch.ttsVoice;
-    if (typeof patch.ttsRate === 'number') doc.ttsRate = patch.ttsRate;
-    if (typeof patch.fontSizePx === 'number') doc.fontSizePx = patch.fontSizePx;
-    if (patch.ledTheme) doc.ledTheme = patch.ledTheme;
+    if (typeof patch.ttsVoice === 'string') doc.ttsVoice = patch.ttsVoice.trim() || 'default';
+    if (
+      patch.speechPacePreset !== undefined ||
+      patch.silencePauseMs !== undefined ||
+      patch.maxUtteranceMs !== undefined ||
+      patch.noiseSensitivity !== undefined ||
+      patch.ttsRate !== undefined
+    ) {
+      const presetChangedToNamed =
+        patch.speechPacePreset &&
+        patch.speechPacePreset !== 'custom' &&
+        patch.silencePauseMs === undefined &&
+        patch.maxUtteranceMs === undefined;
+      const timing = clampSpeechTimingConfig({
+        speechPacePreset: patch.speechPacePreset ?? doc.speechPacePreset,
+        silencePauseMs: presetChangedToNamed ? undefined : (patch.silencePauseMs ?? doc.silencePauseMs),
+        maxUtteranceMs: presetChangedToNamed ? undefined : (patch.maxUtteranceMs ?? doc.maxUtteranceMs),
+        noiseSensitivity: patch.noiseSensitivity ?? doc.noiseSensitivity,
+        ttsRate: patch.ttsRate ?? doc.ttsRate,
+      });
+      doc.speechPacePreset = timing.speechPacePreset;
+      doc.silencePauseMs = timing.silencePauseMs;
+      doc.maxUtteranceMs = timing.maxUtteranceMs;
+      doc.noiseSensitivity = timing.noiseSensitivity;
+      doc.ttsRate = timing.ttsRate;
+    }
+    if (patch.displayPrefs || typeof patch.fontSizePx === 'number' || patch.ledTheme) {
+      const nextDisplayInput: Partial<DisplayPreferences> = {
+        ...doc.displayPrefs,
+        ...(patch.displayPrefs ?? {}),
+      };
+      if (typeof patch.fontSizePx === 'number' && patch.displayPrefs?.cabinFontSizePx === undefined) {
+        nextDisplayInput.cabinFontSizePx = patch.fontSizePx;
+      }
+      if (patch.ledTheme && patch.displayPrefs?.ledColorPreset === undefined) {
+        nextDisplayInput.ledColorPreset = patch.ledTheme === 'light' ? 'light_ink' : 'dark_white';
+      }
+      doc.displayPrefs = normalizeDisplayPreferences(nextDisplayInput, {
+        fontSizePx: doc.fontSizePx,
+        ledTheme: doc.ledTheme,
+      });
+      doc.fontSizePx = doc.displayPrefs.cabinFontSizePx;
+      doc.ledTheme = doc.displayPrefs.ledColorPreset === 'light_ink' ? 'light' : 'dark';
+    }
+    if (Array.isArray(patch.customDisplayPresets)) {
+      doc.customDisplayPresets = sanitizeCustomDisplayPresets(patch.customDisplayPresets);
+    }
     if (typeof patch.saveHistoryLocally === 'boolean') {
       doc.saveHistoryLocally = patch.saveHistoryLocally;
     }

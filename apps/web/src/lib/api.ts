@@ -180,7 +180,7 @@ export const api = {
       ? Promise.resolve({
           status: 'ok',
           service: 'NCH-AgentTranslate (Standalone)',
-          version: '1.5.0',
+          version: '1.6.0',
           activeRooms: 0,
         })
       : apiFetch<{ status: string; service: string; version: string; activeRooms: number }>(
@@ -492,7 +492,12 @@ export const api = {
 
   importGlossaryExcel: (file: File, categoryId: string, defaultLanguage: ForeignLanguageCode) => {
     if (currentRuntimeMode === 'standalone') {
-      return standaloneStore.importGlossaryCsv(getAuthToken(), file, categoryId, defaultLanguage);
+      return standaloneStore.importGlossarySpreadsheet(
+        getAuthToken(),
+        file,
+        categoryId,
+        defaultLanguage
+      );
     }
     const form = new FormData();
     form.append('file', file);
@@ -556,17 +561,20 @@ export const api = {
           }
         ),
 
-  downloadGlossaryTemplate: () => {
+  downloadGlossaryTemplate: async (): Promise<void> => {
     if (currentRuntimeMode === 'standalone') {
-      standaloneStore.downloadGlossaryTemplateCsv();
+      await standaloneStore.downloadGlossaryTemplateExcel();
       return;
     }
     window.open(`${resolveApiBase()}/api/glossary/template`, '_blank');
   },
 
-  downloadGlossaryExport: (categoryId?: string, language?: ForeignLanguageCode) => {
+  downloadGlossaryExport: async (
+    categoryId?: string,
+    language?: ForeignLanguageCode
+  ): Promise<void> => {
     if (currentRuntimeMode === 'standalone') {
-      void standaloneStore.downloadGlossaryExportCsv(categoryId, language);
+      await standaloneStore.downloadGlossaryExportExcel(categoryId, language);
       return;
     }
     const qs = new URLSearchParams();

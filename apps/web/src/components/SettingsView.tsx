@@ -2,14 +2,23 @@ import React, { useEffect, useState } from 'react';
 import { Save, Server } from 'lucide-react';
 import {
   AI_PROVIDER_CATALOG,
+  MAX_UTTERANCE_MS_MAX,
+  MAX_UTTERANCE_MS_MIN,
+  NOISE_SENSITIVITY_CONFIG,
   OFFICIAL_AI_PROVIDERS,
+  SILENCE_PAUSE_MS_MAX,
+  SILENCE_PAUSE_MS_MIN,
+  SPEECH_PACE_PRESETS,
   type AIProviderId,
   type AppSettings,
   type EngineMode,
+  type NoiseSensitivity,
+  type SpeechPacePreset,
   type SttProviderId,
   type UserAccount,
 } from '@nch/shared';
 import { api, getStoredServerUrl, setStoredServerUrl } from '../lib/api';
+import { listSpeechVoices, type SpeechVoiceOption } from '../lib/audioPlayer';
 import { ApiKeyPoolPanel } from './ApiKeyPoolPanel';
 
 interface SettingsViewProps {
@@ -40,6 +49,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     settings.translationProvider
   );
   const [summaryProvider, setSummaryProvider] = useState<AIProviderId>(settings.summaryProvider);
+  const [speechPacePreset, setSpeechPacePreset] = useState<SpeechPacePreset>(
+    settings.speechPacePreset ?? 'balanced'
+  );
+  const [silencePauseMs, setSilencePauseMs] = useState(settings.silencePauseMs ?? 1050);
+  const [maxUtteranceMs, setMaxUtteranceMs] = useState(settings.maxUtteranceMs ?? 13000);
+  const [noiseSensitivity, setNoiseSensitivity] = useState<NoiseSensitivity>(
+    settings.noiseSensitivity ?? 'normal'
+  );
+  const [enableTts, setEnableTts] = useState(settings.enableTts);
+  const [ttsRate, setTtsRate] = useState(settings.ttsRate ?? 1.0);
+  const [ttsVoice, setTtsVoice] = useState(settings.ttsVoice || 'default');
+  const [voices, setVoices] = useState<SpeechVoiceOption[]>(() => listSpeechVoices());
   const [fontSizePx, setFontSizePx] = useState(settings.fontSizePx);
   const [ledTheme, setLedTheme] = useState<'dark' | 'light'>(settings.ledTheme);
   const [saveHistoryLocally, setSaveHistoryLocally] = useState(settings.saveHistoryLocally);
@@ -48,15 +69,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    const refreshVoices = () => setVoices(listSpeechVoices());
+    refreshVoices();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.addEventListener?.('voiceschanged', refreshVoices);
+      return () => {
+        window.speechSynthesis.removeEventListener?.('voiceschanged', refreshVoices);
+      };
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
     setEngineMode(settings.engineMode);
     setLiveProvider(settings.liveProvider);
     setSttProvider(settings.sttProvider);
     setTranslationProvider(settings.translationProvider);
     setSummaryProvider(settings.summaryProvider);
+    setSpeechPacePreset(settings.speechPacePreset ?? 'balanced');
+    setSilencePauseMs(settings.silencePauseMs ?? 1050);
+    setMaxUtteranceMs(settings.maxUtteranceMs ?? 13000);
+    setNoiseSensitivity(settings.noiseSensitivity ?? 'normal');
+    setEnableTts(settings.enableTts);
+    setTtsRate(settings.ttsRate ?? 1.0);
+    setTtsVoice(settings.ttsVoice || 'default');
     setFontSizePx(settings.fontSizePx);
     setLedTheme(settings.ledTheme);
     setSaveHistoryLocally(settings.saveHistoryLocally);
   }, [settings]);
+
+  const handleSelectPacePreset = (next: SpeechPacePreset) => {
+    setSpeechPacePreset(next);
+    if (next !== 'custom') {
+      setSilencePauseMs(SPEECH_PACE_PRESETS[next].silencePauseMs);
+      setMaxUtteranceMs(SPEECH_PACE_PRESETS[next].maxUtteranceMs);
+    }
+  };
 
   const handleSaveGeneral = async () => {
     setSaving(true);
@@ -85,13 +133,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         sttProvider,
         translationProvider,
         summaryProvider,
+        speechPacePreset,
+        silencePauseMs,
+        maxUtteranceMs,
+        noiseSensitivity,
+        enableTts,
+        ttsRate,
+        ttsVoice,
         fontSizePx,
         ledTheme,
         saveHistoryLocally,
       });
 
       onUpdated(updated);
-      setStatusMsg('Đã lưu cấu hình Động cơ AI & Giao diện thành công.');
+      setStatusMsg('Đã lưu cấu hình Động cơ AI, Nhịp nghe & Giao diện thành công.');
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Lỗi lưu cấu hình');
     } finally {
@@ -106,8 +161,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <h2 className="page-title">Cấu hình Động cơ AI & Máy chủ Trung tâm</h2>
             <p className="page-desc">
-              Chọn chế độ phiên dịch, địa chỉ máy chủ bệnh viện và quản lý kho 2 tầng API Key (1.
-              API Quản trị mặc định & 2. API User bổ sung có tự động chuyển khi hết hạn mức).
+              Chọn chế độ phiên dịch, nhịp nghe / lọc ồn hội trường, địa chỉ máy chủ bệnh viện và
+              quản lý kho 2 tầng API Key (1. API Quản trị mặc định & 2. API User bổ sung có tự động
+              chuyển khi hết hạn mức).
             </p>
           </div>
           <button
@@ -219,6 +275,104 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
+        {/* Audio VAD, Noise Sensitivity & TTS section */}
+        <div
+          className="form-grid"
+          style={{ paddingTop: 12, paddingBottom: 12, borderTop: '1px solid var(--border-subtle)' }}
+        >
+          <div className="field">
+            <label>Chế độ nhịp nghe & ngắt nghỉ lời (VAD)</label>
+            <select
+              value={speechPacePreset}
+              disabled={!currentUser}
+              onChange={(e) => handleSelectPacePreset(e.target.value as SpeechPacePreset)}
+            >
+              <option value="fast">{SPEECH_PACE_PRESETS.fast.labelVi} — 0.65s / tối đa 8s</option>
+              <option value="balanced">
+                {SPEECH_PACE_PRESETS.balanced.labelVi} — 1.05s / tối đa 13s
+              </option>
+              <option value="slow">{SPEECH_PACE_PRESETS.slow.labelVi} — 1.65s / tối đa 20s</option>
+              <option value="custom">Tùy chỉnh chi tiết</option>
+            </select>
+          </div>
+
+          <div className="field">
+            <label>Thời gian chờ ngắt câu ({(silencePauseMs / 1000).toFixed(2)} giây)</label>
+            <input
+              type="range"
+              min={SILENCE_PAUSE_MS_MIN}
+              max={SILENCE_PAUSE_MS_MAX}
+              step={50}
+              value={silencePauseMs}
+              disabled={!currentUser}
+              onChange={(e) => {
+                setSpeechPacePreset('custom');
+                setSilencePauseMs(Number(e.target.value));
+              }}
+            />
+          </div>
+
+          <div className="field">
+            <label>Độ dài tối đa mỗi đoạn dịch ({Math.round(maxUtteranceMs / 1000)} giây)</label>
+            <input
+              type="range"
+              min={MAX_UTTERANCE_MS_MIN}
+              max={MAX_UTTERANCE_MS_MAX}
+              step={1000}
+              value={maxUtteranceMs}
+              disabled={!currentUser}
+              onChange={(e) => {
+                setSpeechPacePreset('custom');
+                setMaxUtteranceMs(Number(e.target.value));
+              }}
+            />
+          </div>
+
+          <div className="field">
+            <label>Độ nhạy Micro / Lọc ồn hội trường</label>
+            <select
+              value={noiseSensitivity}
+              disabled={!currentUser}
+              onChange={(e) => setNoiseSensitivity(e.target.value as NoiseSensitivity)}
+            >
+              {(['quiet', 'normal', 'noisy'] as NoiseSensitivity[]).map((lvl) => (
+                <option key={lvl} value={lvl}>
+                  {NOISE_SENSITIVITY_CONFIG[lvl].labelVi}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field">
+            <label>Tốc độ đọc giọng nói TTS ({ttsRate.toFixed(2)}x)</label>
+            <input
+              type="range"
+              min={0.8}
+              max={1.4}
+              step={0.05}
+              value={Math.max(0.8, Math.min(1.4, ttsRate))}
+              disabled={!currentUser}
+              onChange={(e) => setTtsRate(Number(e.target.value))}
+            />
+          </div>
+
+          <div className="field">
+            <label>Giọng đọc TTS ưu tiên</label>
+            <select
+              value={ttsVoice}
+              disabled={!currentUser}
+              onChange={(e) => setTtsVoice(e.target.value)}
+            >
+              <option value="default">Mặc định tự chọn theo ngôn ngữ đích</option>
+              {voices.map((v) => (
+                <option key={`${v.name}-${v.lang}`} value={v.name}>
+                  {v.name} ({v.lang})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
         <div className="form-grid" style={{ paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
           <div className="field">
             <label>
@@ -235,8 +389,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <label>Cỡ chữ bản dịch Tiếng Việt ({fontSizePx}px)</label>
             <input
               type="range"
-              min={18}
-              max={42}
+              min={16}
+              max={48}
               value={fontSizePx}
               disabled={!currentUser}
               onChange={(e) => setFontSizePx(Number(e.target.value))}

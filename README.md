@@ -6,13 +6,25 @@
 
 ---
 
-## Tính năng nổi bật
+## Tính năng nổi bật (Cập nhật `v1.6.0`)
 
-- **Phiên dịch Cabin thời gian thực (Subtitle-first):** Chia đôi màn hình hiển thị đồng thời **Ngôn ngữ gốc** và **Bản dịch Tiếng Việt cỡ chữ lớn**, tự động bôi đậm thuật ngữ Y khoa và hiện thẻ tra cứu bên cạnh. Nút **Đọc giọng nói** có thể bật/tắt tùy ý.
+- **Phiên dịch Cabin thời gian thực (Subtitle-first) & Tinh chỉnh Nhịp nghe trực tiếp:**
+  - Hiển thị đồng thời **Ngôn ngữ gốc**, **Bản dịch Tiếng Việt cỡ chữ lớn**, tự động bôi đậm thuật ngữ Y khoa và hiện thẻ tra cứu bên cạnh.
+  - **Chỉnh nhịp nghe & lọc ồn ngay khi phiên dịch đang chạy (mới ở `v1.6.0`):**
+    - 3 chế độ chọn nhanh 1 chạm: **Nhanh (Hỏi đáp Q&A — 0.65s)**, **Cân bằng (Hội thảo chuẩn — 1.05s)**, **Báo cáo dài (Giọng chậm — 1.65s)**, hoặc kéo tay thời gian chờ ngắt câu (`0.4s – 2.5s`) và độ dài tối đa mỗi đoạn (`6s – 25s`).
+    - **3 mức lọc ồn nền hội trường** (*Phòng kín / Chuẩn / Hội trường ồn*) kèm vạch ngưỡng hiển thị trực tiếp trên thanh sóng âm để kỹ thuật viên dễ quan sát.
+    - Nút **Ngắt & Dịch ngay** (phím tắt `Space`) giúp chốt và dịch ngay câu vừa nói xong mà không cần chờ hết khoảng lặng.
+    - **Điều khiển Đọc giọng nói (TTS):** Bật/tắt tùy ý, chỉnh tốc độ đọc (`0.8x – 1.4x`) và chọn đúng giọng đọc theo ngôn ngữ đích.
 - **Thu âm linh hoạt cho mọi kịch bản hội thảo:**
   - Thu trực tiếp từ **Micro / Bàn Mixer hội trường** (chọn đúng cổng âm thanh USB/Line-in).
   - Thu trực tiếp âm thanh cuộc họp **Zoom, MS Teams, Google Meet** chỉ với 1 nút bấm (`Zoom / Teams`).
   - Chế độ **Hội thoại 2 chiều (Q&A / Hội chẩn)** đảo chiều 1 chạm giữa bác sĩ Việt Nam và chuyên gia quốc tế.
+- **Tùy chỉnh Giao diện tại chỗ, Màn chiếu LED & Chế độ 2 Màn hình tách rời (mới ở `v1.6.0`):**
+  - **5 bố cục 1 chạm** ngay trên màn hình dịch: *3 cột đầy đủ*, *2 cột rộng*, *Chỉ bản dịch cỡ lớn*, *Song ngữ xếp dọc từng cặp câu*, và *Thanh phụ đề Lower-Third* (hỗ trợ nền tối mờ hoặc **nền xanh lá Chroma Key `#00B140`** để lồng dưới slide PowerPoint / OBS / Livestream).
+  - Nút `A-` / `A+` trực tiếp trên đầu khung dịch (`16–48px` cho Cabin, `24–84px` cho LED), chỉnh **giãn dòng**, **độ đậm chữ**, **căn lề**, **đảo thứ tự câu** (mới ở dưới hoặc mới ở trên), **số câu LED (`1–5`)** và **5 bảng màu tương phản cao** (*Đen-Trắng*, *Đen-Vàng LED*, *Xanh Navy-Cyan*, *Sáng*, *Chroma Green*).
+  - **Preset hiển thị:** Có sẵn 3 mẫu (*Hội trường LED chuẩn*, *Laptop bác sĩ*, *OBS / Livestream Lower-Third*) và hỗ trợ lưu/xóa Preset tùy chỉnh của riêng bạn.
+  - **Màn hình chiếu rời (Dual-Screen):** 1 chạm mở cửa sổ chiếu phụ đề sạch riêng biệt (`?presenter=1`) để kéo sang màn hình thứ 2 / Máy chiếu / TV HDMI, tự động đồng bộ từng chữ theo thời gian thực qua `BroadcastChannel`.
+  - Tự động tạo **Mã QR Phòng Hội thảo** để đại biểu quét bằng iPhone/Android xem phụ đề Tiếng Việt trực tiếp trên điện thoại mà không cần cài ứng dụng.
 - **Đa hãng AI trong 1 ứng dụng:**
   - **Google Gemini (`gemini-4-live-translate` / `gemini-3.5-flash-lite`)** — *Mặc định, có gói miễn phí thử nghiệm, nạp thẳng từ điển Y khoa*.
   - **OpenAI GPT (`gpt-realtime-2.1` / `gpt-4.1-mini` / `gpt-4o-mini-transcribe`)**.
@@ -22,10 +34,7 @@
   - API Key lưu trên máy chủ được mã hóa chuẩn **AES-256-GCM**; người dùng cấp dưới có thể bổ sung thêm Key chính thức cá nhân (Google Gemini, OpenAI, Anthropic Claude, xAI Grok) tự động chuyển khi hết hạn mức.
 - **Bộ Từ điển Chuyên môn Y khoa 2 tầng (nạp sẵn 150+ thuật ngữ Nhi khoa & Hồi sức):**
   - Phân loại theo **Chuyên khoa** (PICU/NICU, Tim mạch Nhi, Hô hấp & Truyền nhiễm, Cấp cứu & Dược lý) và **Ngôn ngữ (`EN/FR/ZH/JA`)**.
-  - Hỗ trợ **Nhập / Xuất hàng loạt an toàn từ file Excel (`.xlsx`) và `.csv`** (giới hạn dung lượng, chống giải nén độc hại và chống Excel/CSV Formula Injection) kèm file Excel mẫu tải sẵn.
-- **Màn hình chiếu LED & Phát phụ đề qua Mã QR Hội trường:**
-  - Chế độ **Phóng to màn hình chiếu LED** toàn màn hình (nền tối/sáng, tăng giảm cỡ chữ).
-  - Tự động tạo **Mã QR Phòng Hội thảo** để đại biểu quét bằng iPhone/Android xem phụ đề Tiếng Việt trực tiếp trên điện thoại mà không cần cài ứng dụng.
+  - Hỗ trợ **Nhập / Xuất / Tải file mẫu Excel (`.xlsx`) và `.csv` an toàn** ở **cả chế độ Máy chủ lẫn chế độ Độc lập** (GitHub Pages / Windows / macOS / Android — mới ở `v1.6.0`) với đầy đủ rào chắn bảo mật (chặn `.xls` đời cũ, chống ZIP-bomb/path traversal, giới hạn 5 MB / 5.000 dòng / 30 cột / 500 ký tự/ô, chống Excel/CSV Formula Injection).
 - **Lưu lịch sử & Xuất Biên bản Hội thảo:**
   - Tự động lưu phiên dịch vào SQLite cục bộ trên máy chủ.
   - Tạo **Tóm tắt Hội thảo Y khoa bằng AI** và xuất 1 chạm ra **Word (`.docx`)**, **In / PDF**, **Phụ đề (`.srt`)**, **Text (`.txt`)**.
@@ -60,9 +69,9 @@ powershell -ExecutionPolicy Bypass -File deploy\install-windows.ps1
 
 ### Cách 3: Tải App cài đặt cho Windows (`.exe`), macOS (`.dmg`), Android (`.apk`) và iPhone/iPad (PWA)
 
-- **Windows (`.exe` / `.msi`), macOS (`.dmg`), Android (`.apk`):**
-  - Tải trực tiếp từ mục **Releases** trên GitHub `NCH-AgentTranslate` (hoặc chạy tay tại tab **Actions → CI & Cross-Platform Installers → Run workflow** / tạo tag `v1.5.0`).
-  - Khi mở App trên máy tính/Android, vào mục **Cài đặt → Địa chỉ Máy chủ Bệnh viện** để trỏ về địa chỉ máy chủ cơ quan của bạn (VD: `https://translate.benhviennhi.org.vn`).
+- **Windows (`.exe` / `.msi`), macOS Universal (`.dmg`), Android (`.apk`):**
+  - Tải trực tiếp từ mục **Releases** trên GitHub `NCH-AgentTranslate` (hoặc chạy tay tại tab **Actions → CI & Cross-Platform Installers → Run workflow** / tạo tag `v1.6.0`).
+  - Khi mở App trên máy tính/Android, vào mục **Cài đặt → Địa chỉ Máy chủ Bệnh viện** để trỏ về địa chỉ máy chủ cơ quan của bạn (VD: `https://translate.benhviennhi.org.vn`), hoặc dùng ngay ở **chế độ Độc lập** mà không cần máy chủ.
 - **iPhone / iPad (Miễn phí không cần Apple Developer):**
   - Mở địa chỉ máy chủ bằng **Safari** → nhấn nút **Chia sẻ (Share)** → chọn **Thêm vào Màn hình chính (Add to Home Screen)**. Biểu tượng `NCH-Translate` sẽ xuất hiện và hoạt động như ứng dụng gốc.
 
@@ -75,13 +84,13 @@ Hệ thống **không còn dùng mật khẩu mặc định công khai**. Mọi 
 1. **Khởi tạo Quản trị lần đầu (`admin`):**
    - **Trên giao diện ứng dụng / Web / Desktop / Android:** Ở lần mở đầu tiên khi hệ thống chưa có tài khoản quản trị, màn hình **Khởi tạo Quản trị viên lần đầu** sẽ tự động hiện lên để chủ sở hữu tự đặt **Tên đăng nhập** và **Mật khẩu mạnh riêng**.
    - **Triển khai máy chủ tự động (Headless / Docker):** Quản trị viên hạ tầng có thể khai báo sẵn `NCH_ADMIN_USERNAME` và `NCH_ADMIN_PASSWORD` trong file `.env` trước khi chạy lần đầu (mật khẩu phải đạt tiêu chuẩn mật khẩu mạnh bên dưới). Nếu để trống `NCH_ADMIN_PASSWORD`, máy chủ sẽ mở màn hình Khởi tạo lần đầu ngay trên trình duyệt.
-   - **Tương thích nâng cấp:** Các hệ thống đã khởi tạo và đổi mật khẩu ở phiên bản trước sẽ được giữ nguyên toàn bộ tài khoản, từ điển và API Key khi nâng cấp lên `v1.5.0`.
+   - **Tương thích nâng cấp:** Các hệ thống đã khởi tạo và đổi mật khẩu ở phiên bản trước (`v1.5.0` trở về trước) sẽ được giữ nguyên toàn bộ tài khoản, từ điển và API Key khi nâng cấp lên `v1.6.0`.
    - Sau khi đăng nhập, mở tab **Quản trị** để tạo tài khoản cho bác sĩ/thư ký, **cấp hoặc thu hồi quyền Biên tập viên (`editor`)**, khóa/mở khóa tài khoản, đặt lại mật khẩu, và quản lý kho **API Quản trị mặc định** (bao gồm cả cổng API bên thứ 3 như KingOfAPI / OpenRouter / Ollama).
 2. **Biên tập viên Từ điển (`editor`):**
    - Được phép trực tiếp thêm/sửa/xóa thuật ngữ Y khoa, tạo chuyên khoa mới, **Nhập file Excel (`.xlsx`) / `.csv`**, và **Phê duyệt các đề xuất đóng góp** của đồng nghiệp. Mọi thuật ngữ bổ sung đều tự động ghi nhận tên người đóng góp.
    - Có thể bổ sung **API User** của 4 nhà cung cấp chính thức (Google Gemini, OpenAI, Anthropic Claude, xAI Grok) và sử dụng ngầm bộ **API Quản trị mặc định** do Admin cài sẵn (không nhìn thấy khóa hay phần cấu hình cổng bên thứ 3).
 3. **Thành viên (`viewer` / khách mở trình duyệt):**
-   - Sử dụng ngay tính năng phiên dịch Cabin, Hội thoại 2 chiều, Chiếu LED, Quét QR, xuất biên bản, và gửi **Đề xuất đóng góp thuật ngữ mới** vào hàng đợi chờ phê duyệt.
+   - Sử dụng ngay tính năng phiên dịch Cabin, Hội thoại 2 chiều, Chiếu LED / Dual-Screen, Quét QR, xuất biên bản, và gửi **Đề xuất đóng góp thuật ngữ mới** vào hàng đợi chờ phê duyệt.
    - Tương tự Biên tập viên, chỉ thấy và nhập được **API User** của 4 nhà cung cấp chính thức; vẫn dùng ngầm bộ API Quản trị mặc định mà Admin đã cài sẵn.
 
 ---
@@ -97,9 +106,9 @@ Hệ thống **không còn dùng mật khẩu mặc định công khai**. Mọi 
   - Luôn truy cập qua **HTTPS** (dùng `Caddy HTTPS` tích hợp sẵn trong `deploy/docker-compose.yml`) khi triển khai trong mạng LAN bệnh viện hoặc Internet để bảo vệ mật khẩu đăng nhập và cho phép trình duyệt cấp quyền Micro.
 - **Giới hạn phân quyền API bên thứ 3:**
   - Chỉ tài khoản Quản trị cao nhất (`admin`) mới có quyền cấu hình `baseUrl`, cổng ngoài (KingOfAPI / OpenRouter / Ollama / Custom), giao thức `apiFormat`, và quét danh sách model `/models`. Mọi yêu cầu trái quyền từ tài khoản cấp dưới đều bị chặn với mã lỗi `HTTP 403`.
-- **An toàn Nhập / Xuất file Từ điển Excel & CSV:**
-  - Không dùng gói `xlsx` (SheetJS) cũ; sử dụng thư viện đọc/ghi `.xlsx` thuần an toàn (`read-excel-file` & `write-excel-file`).
-  - Tự động giới hạn dung lượng file tối đa **5 MB**, tối đa **5.000 dòng / 30 cột**, độ dài mỗi ô tối đa **500 ký tự**, kiểm tra chống ZIP-bomb/path traversal trước khi giải nén `.xlsx`, và vô hiệu hóa **Excel/CSV Formula Injection** (`=`, `+`, `-`, `@` ở đầu ô) ở cả chiều xuất lẫn chiều nhập.
+- **An toàn Nhập / Xuất file Từ điển Excel & CSV (cả Máy chủ & Độc lập):**
+  - Không dùng gói `xlsx` (SheetJS) cũ; sử dụng thư viện đọc/ghi `.xlsx` thuần an toàn (`read-excel-file` & `write-excel-file`) dùng chung bộ kiểm tra an toàn trong `@nch/shared`.
+  - Tự động giới hạn dung lượng file tối đa **5 MB**, chặn file `.xls` đời cũ (OLE2), tối đa **5.000 dòng / 30 cột**, độ dài mỗi ô tối đa **500 ký tự**, kiểm tra chống ZIP-bomb/path traversal trước khi giải nén `.xlsx`, và vô hiệu hóa **Excel/CSV Formula Injection** (`=`, `+`, `-`, `@` ở đầu ô) ở cả chiều xuất lẫn chiều nhập.
 
 ---
 
@@ -115,10 +124,10 @@ Hệ thống **không còn dùng mật khẩu mặc định công khai**. Mọi 
 
 ```text
 NCH-AgentTranslate/
-├── packages/shared/       # Kiểu dữ liệu dùng chung, bộ từ điển mẫu Nhi khoa (154 thuật ngữ) & bộ khớp 2 tầng
+├── packages/shared/       # Kiểu dữ liệu, preset nhịp nghe/hiển thị, VAD, bộ kiểm tra Excel/ZIP an toàn & 154 thuật ngữ Nhi khoa
 ├── apps/server/           # Máy chủ Node.js (Fastify + WebSocket + SQLite + AES-256 + Đa AI + Xuất Word/Excel/SRT)
-├── apps/web/              # Giao diện Web/PWA (React 19 + TypeScript + Vanilla CSS + Audio PCM 16kHz + QR + LED)
-├── apps/desktop/          # Cấu hình Tauri 2.0 đóng gói Windows (.exe/.msi) & macOS (.dmg)
+├── apps/web/              # Giao diện Web/PWA (React 19 + TypeScript + Audio PCM 16kHz + Dual-Screen LED + Excel độc lập)
+├── apps/desktop/          # Cấu hình Tauri 2.0 đóng gói Windows (.exe/.msi) & macOS Universal (.dmg)
 ├── apps/mobile/           # Cấu hình Capacitor đóng gói Android (.apk) & iOS
 ├── deploy/                # Docker Compose, Caddy HTTPS, script cài tự động Ubuntu & Windows
 └── .github/workflows/     # GitHub Actions kiểm thử và đóng gói tự động đa nền tảng

@@ -299,21 +299,35 @@ export const GlossaryView: React.FC<GlossaryViewProps> = ({
             id="btn-glossary-template"
             type="button"
             className="btn btn--sm"
-            onClick={() => api.downloadGlossaryTemplate()}
+            onClick={() =>
+              void api.downloadGlossaryTemplate().catch((err) =>
+                setBanner({
+                  type: 'error',
+                  text: err instanceof Error ? err.message : 'Không tải được file Excel mẫu.',
+                })
+              )
+            }
           >
             <FileSpreadsheet size={15} />
-            Tải file mẫu
+            Tải file mẫu (.xlsx)
           </button>
           <button
             id="btn-glossary-export"
             type="button"
             className="btn btn--sm"
             onClick={() =>
-              api.downloadGlossaryExport(selectedCatId || undefined, langFilter || undefined)
+              void api
+                .downloadGlossaryExport(selectedCatId || undefined, langFilter || undefined)
+                .catch((err) =>
+                  setBanner({
+                    type: 'error',
+                    text: err instanceof Error ? err.message : 'Không xuất được file Excel.',
+                  })
+                )
             }
           >
             <Download size={15} />
-            Xuất Excel / CSV
+            Xuất Excel (.xlsx)
           </button>
 
           {canEdit ? (
@@ -325,7 +339,7 @@ export const GlossaryView: React.FC<GlossaryViewProps> = ({
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Upload size={15} />
-                Nhập Excel / CSV
+                Nhập Excel (.xlsx) / CSV
               </button>
               <input
                 ref={fileInputRef}

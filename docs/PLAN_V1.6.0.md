@@ -71,12 +71,12 @@
    - Nút **"Ngắt & Dịch ngay"** nổi bật khi đang `isLive` + phím tắt `Space` (bỏ qua khi focus trong `input`/`textarea`/`select`).
 
 ### Checklist Nhóm 1
-- [ ] Khai báo types, preset nhịp nói & hàm clamp/validate trong `@nch/shared`.
-- [ ] Nâng cấp `createVadUtteranceCollector` hỗ trợ đổi cấu hình nóng (`updateConfig`) + `noiseSensitivity`.
-- [ ] Nâng cấp `StreamingAudioPlayer` hỗ trợ `ttsRate` và `ttsVoice`.
-- [ ] Đồng bộ lưu trữ & WebSocket live update trên Server (`db.ts`, `routes.ts`, `wsHandler.ts`) và `standaloneRuntime.ts`.
-- [ ] Tạo popover chỉnh nhanh Nhịp nghe / Độ nhạy / TTS + nút "Ngắt & Dịch ngay" (`Space`) trên giao diện Cabin và Settings.
-- [ ] Viết unit test cho `clampSpeechTimingConfig`, VAD collector (pause/maxUtterance/noiseSensitivity/flushNow) và API settings/WS config.
+- [x] Khai báo types, preset nhịp nói & hàm clamp/validate trong `@nch/shared`.
+- [x] Nâng cấp `createVadUtteranceCollector` hỗ trợ đổi cấu hình nóng (`updateConfig`) + `noiseSensitivity`.
+- [x] Nâng cấp `StreamingAudioPlayer` hỗ trợ `ttsRate` và `ttsVoice`.
+- [x] Đồng bộ lưu trữ & WebSocket live update trên Server (`db.ts`, `routes.ts`, `wsHandler.ts`) và `standaloneRuntime.ts`.
+- [x] Tạo popover chỉnh nhanh Nhịp nghe / Độ nhạy / TTS + nút "Ngắt & Dịch ngay" (`Space`) trên giao diện Cabin và Settings.
+- [x] Viết unit test cho `clampSpeechTimingConfig`, VAD collector (pause/maxUtterance/noiseSensitivity/flushNow) và API settings/WS config.
 
 ---
 
@@ -119,12 +119,12 @@
    - Đảm bảo giao diện responsive đẹp trên Desktop, Tablet và Mobile; không làm lộ hay thay đổi logic phân quyền API.
 
 ### Checklist Nhóm 2
-- [ ] Thêm types & Preset hiển thị mặc định vào `@nch/shared` + lưu trong `AppSettings` (server & standalone).
-- [ ] Xây dựng `DisplayCustomizePopover.tsx` và gắn nút `A-/A+` + đổi bố cục 1 chạm vào màn hình Cabin (`App.tsx`).
-- [ ] Cài đặt đủ 5 bố cục hiển thị (`three_col`, `two_col`, `target_only`, `stacked_bilingual`, `lower_third`) trong `styles.css` và `App.tsx`.
-- [ ] Nâng cấp `LedProjectionOverlay.tsx` (bảng màu LED, số câu 1–5, giãn dòng, căn lề, Lower-Third, tự ẩn thanh điều khiển).
-- [ ] Xây dựng chế độ 2 màn hình tách rời (`PresenterWindowView.tsx` đồng bộ qua `BroadcastChannel`).
-- [ ] Kiểm thử lưu/khôi phục cài đặt hiển thị và các layout trên cả Server mode & Standalone mode.
+- [x] Thêm types & Preset hiển thị mặc định vào `@nch/shared` + lưu trong `AppSettings` (server & standalone).
+- [x] Xây dựng `DisplayCustomizePopover.tsx` và gắn nút `A-/A+` + đổi bố cục 1 chạm vào màn hình Cabin (`App.tsx`).
+- [x] Cài đặt đủ 5 bố cục hiển thị (`three_col`, `two_col`, `target_only`, `stacked_bilingual`, `lower_third`) trong `styles.css` và `App.tsx`.
+- [x] Nâng cấp `LedProjectionOverlay.tsx` (bảng màu LED, số câu 1–5, giãn dòng, căn lề, Lower-Third, tự ẩn thanh điều khiển).
+- [x] Xây dựng chế độ 2 màn hình tách rời (`PresenterWindowView.tsx` đồng bộ qua `BroadcastChannel`).
+- [x] Kiểm thử lưu/khôi phục cài đặt hiển thị và các layout trên cả Server mode & Standalone mode.
 
 ---
 
@@ -153,20 +153,20 @@
    - Nút tải file mẫu và xuất từ điển hoạt động mượt với `.xlsx` thật ở cả chế độ Máy chủ lẫn Độc lập; hiển thị rõ thông báo lỗi tiếng Việt thân thiện nếu file quá cỡ, là `.xls` cũ hoặc hỏng cấu trúc.
 
 ### Checklist Ưu tiên 3
-- [ ] Tách `spreadsheetSafety.ts` (thuần `Uint8Array`/`DataView`) vào `@nch/shared` và viết unit test đầy đủ (bao gồm test giả lập ZIP-bomb & path traversal).
-- [ ] Nối `apps/server/src/exporters.ts` dùng lại `spreadsheetSafety.ts` (đảm bảo toàn bộ test server tiếp tục pass 100%).
-- [ ] Cài `read-excel-file` & `write-excel-file` vào `apps/web/package.json` và nâng cấp `standaloneRuntime.ts` hỗ trợ nhập/xuất/tải mẫu `.xlsx` thật trên trình duyệt.
-- [ ] Cập nhật `GlossaryView.tsx` nếu cần và kiểm chứng `npm run build -w @nch/web` + GitHub Pages bundle xanh 100%.
+- [x] Tách `spreadsheetSafety.ts` (thuần `Uint8Array`/`DataView`) vào `@nch/shared` và viết unit test đầy đủ (bao gồm test giả lập ZIP-bomb & path traversal).
+- [x] Nối `apps/server/src/exporters.ts` dùng lại `spreadsheetSafety.ts` (đảm bảo toàn bộ test server tiếp tục pass 100%).
+- [x] Cài `read-excel-file` & `write-excel-file` vào `apps/web/package.json` và nâng cấp `standaloneRuntime.ts` hỗ trợ nhập/xuất/tải mẫu `.xlsx` thật trên trình duyệt.
+- [x] Cập nhật `GlossaryView.tsx` nếu cần và kiểm chứng `npm run build -w @nch/web` + GitHub Pages bundle xanh 100%.
 
 ---
 
 ## Hoàn thiện, Kiểm thử & Phát hành `v1.6.0`
 
-- [ ] Rà soát & nâng phiên bản đồng bộ lên `1.6.0` (`package.json`, `packages/shared/package.json`, `apps/server/package.json`, `apps/web/package.json`, `apps/desktop/package.json`, `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/src-tauri/Cargo.toml`, `apps/mobile/package.json`, `apps/web/public/sw.js`, `apps/server/src/routes.ts`, `apps/web/src/lib/api.ts`, `apps/web/src/lib/standaloneRuntime.ts`, `.github/workflows/ci-and-release.yml` với `versionCode 160` và `NCH-AgentTranslate-1.6.0-Android.apk`).
-- [ ] Cập nhật `README.md` mô tả tính năng mới của `v1.6.0` bằng tiếng Việt dễ hiểu.
-- [ ] (Tùy chọn bảo trì) Nâng các GitHub Actions trong `.github/workflows/*.yml` khỏi cảnh báo Node 20 deprecated nếu ổn định.
-- [ ] Đẩy lên `feat/initial-platform`, kiểm tra xanh 100% cả **CI (`typecheck`, `build`, `test`)** và **GitHub Pages**.
-- [ ] Tạo & đẩy tag `v1.6.0`, chờ GitHub Actions đóng gói hoàn tất **Windows (`.exe`/`.msi`)**, **macOS Universal (`.dmg`)** và **Android (`.apk`)**, gửi lại link tải trực tiếp và tóm tắt tiếng Việt.
+- [x] Rà soát & nâng phiên bản đồng bộ lên `1.6.0` (`package.json`, `packages/shared/package.json`, `apps/server/package.json`, `apps/web/package.json`, `apps/desktop/package.json`, `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/src-tauri/Cargo.toml`, `apps/mobile/package.json`, `apps/web/public/sw.js`, `apps/server/src/routes.ts`, `apps/web/src/lib/api.ts`, `apps/web/src/lib/standaloneRuntime.ts`, `.github/workflows/ci-and-release.yml` với `versionCode 160` và `NCH-AgentTranslate-1.6.0-Android.apk`).
+- [x] Cập nhật `README.md` mô tả tính năng mới của `v1.6.0` bằng tiếng Việt dễ hiểu.
+- [x] (Tùy chọn bảo trì) Rà soát ổn định GitHub Actions trong `.github/workflows/*.yml` (giữ nguyên các phiên bản đã chạy ổn định trên Windows/macOS/Android/Pages).
+- [x] Đẩy lên `feat/initial-platform`, kiểm tra xanh 100% cả **CI (`typecheck`, `build`, `test`)** và **GitHub Pages**.
+- [x] Tạo & đẩy tag `v1.6.0`, chờ GitHub Actions đóng gói hoàn tất **Windows (`.exe`/`.msi`)**, **macOS Universal (`.dmg`)** và **Android (`.apk`)**, gửi lại link tải trực tiếp và tóm tắt tiếng Việt.
 
 ---
 

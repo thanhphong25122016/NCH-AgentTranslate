@@ -1,12 +1,16 @@
 import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
 import {
+  clampSpeechTimingConfig,
   classifyFailoverError,
+  getNoiseSensitivityThresholds,
   matchGlossaryTerms,
+  NOISE_SENSITIVITY_CONFIG,
   type AIProviderId,
   type EngineMode,
   type GlossaryTerm,
   type LanguageCode,
+  type NoiseSensitivity,
   type SessionMode,
   type SttProviderId,
   type TranscriptSegment,
@@ -38,6 +42,11 @@ interface ActiveInterpreterState {
   sttProvider: SttProviderId;
   translationProvider: AIProviderId;
   enableTts: boolean;
+  silencePauseMs: number;
+  maxUtteranceMs: number;
+  noiseSensitivity: NoiseSensitivity;
+  rmsThreshold: number;
+  minFlushRms: number;
   glossaryTerms: GlossaryTerm[];
   clientBaseUrl?: string;
   clientModel?: string;
@@ -145,7 +154,8 @@ export function attachWebSocketHandler(
 
     try {
       const rms = computePcm16Rms(combined);
-      if (rms < 0.016) {
+      const minRms = force ? active.minFlushRms * 0.65 : active.minFlushRms;
+      if (rms < minRms) {
         return; // Skip ambient noise / silence
       }
 
@@ -494,6 +504,15 @@ export function attachWebSocketHandler(
           roomCode: room.roomCode,
         });
 
+        const audioCfg = clampSpeechTimingConfig({
+          speechPacePreset: settings.speechPacePreset,
+          silencePauseMs: msg.silencePauseMs ?? settings.silencePauseMs,
+          maxUtteranceMs: msg.maxUtteranceMs ?? settings.maxUtteranceMs,
+          noiseSensitivity: msg.noiseSensitivity ?? settings.noiseSensitivity,
+          ttsRate: settings.ttsRate,
+        });
+        const noiseSpec = getNoiseSensitivityThresholds(audioCfg.noiseSensitivity);
+
         active = {
           sessionId,
           roomCode: room.roomCode,
@@ -506,6 +525,11 @@ export function attachWebSocketHandler(
           sttProvider,
           translationProvider,
           enableTts: msg.enableTts,
+          silencePauseMs: audioCfg.silencePauseMs,
+          maxUtteranceMs: audioCfg.maxUtteranceMs,
+          noiseSensitivity: audioCfg.noiseSensitivity,
+          rmsThreshold: noiseSpec.serverRmsThreshold,
+          minFlushRms: noiseSpec.serverMinFlushRms,
           glossaryTerms,
           clientBaseUrl: user.role === 'admin' ? msg.clientBaseUrl : undefined,
           clientModel: msg.clientModel,
@@ -527,11 +551,11 @@ export function attachWebSocketHandler(
         active.flushInterval = setInterval(() => {
           if (!active || active.liveConnected || active.pcmBuffers.length === 0) return;
           const elapsedSinceVoice = Date.now() - active.lastVoiceAt;
-          const maxUtteranceBytes = active.pcmSampleRate * 2 * 10.0;
-          if (active.pcmBytesQueued >= maxUtteranceBytes || elapsedSinceVoice > 1150) {
+          const maxUtteranceBytes = active.pcmSampleRate * 2 * (active.maxUtteranceMs / 1000);
+          if (active.pcmBytesQueued >= maxUtteranceBytes || elapsedSinceVoice >= active.silencePauseMs) {
             void flushBufferedAudio(false);
           }
-        }, 400);
+        }, 250);
 
         send({
           type: 'session.ready',
@@ -568,6 +592,28 @@ export function attachWebSocketHandler(
         break;
       }
 
+      case 'session.update_audio_config': {
+        if (!active) return;
+        const clamped = clampSpeechTimingConfig({
+          speechPacePreset: 'custom',
+          silencePauseMs: msg.silencePauseMs ?? active.silencePauseMs,
+          maxUtteranceMs: msg.maxUtteranceMs ?? active.maxUtteranceMs,
+          noiseSensitivity: msg.noiseSensitivity ?? active.noiseSensitivity,
+        });
+        const nextNoise = getNoiseSensitivityThresholds(clamped.noiseSensitivity);
+        active.silencePauseMs = clamped.silencePauseMs;
+        active.maxUtteranceMs = clamped.maxUtteranceMs;
+        active.noiseSensitivity = clamped.noiseSensitivity;
+        active.rmsThreshold = nextNoise.serverRmsThreshold;
+        active.minFlushRms = nextNoise.serverMinFlushRms;
+        send({
+          type: 'status',
+          level: 'info',
+          message: `Đã cập nhật nhịp nghe trực tiếp: ngắt câu ${(clamped.silencePauseMs / 1000).toFixed(2)}s · tối đa ${Math.round(clamped.maxUtteranceMs / 1000)}s · lọc ồn ${NOISE_SENSITIVITY_CONFIG[clamped.noiseSensitivity].shortLabelVi}.`,
+        });
+        break;
+      }
+
       case 'audio.chunk': {
         if (!active) return;
         if (active.liveBridge && active.liveConnected) {
@@ -579,7 +625,7 @@ export function attachWebSocketHandler(
         active.pcmSampleRate = msg.sampleRate || 16000;
         active.pcmBuffers.push(buf);
         active.pcmBytesQueued += buf.length;
-        if (computePcm16Rms(buf) >= 0.018) {
+        if (computePcm16Rms(buf) >= active.rmsThreshold) {
           active.lastVoiceAt = Date.now();
         }
         break;

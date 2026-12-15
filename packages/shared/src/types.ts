@@ -1,3 +1,6 @@
+import type { DisplayPreferences, DisplayPreset } from './displayPresets.js';
+import type { NoiseSensitivity, SpeechPacePreset } from './presets.js';
+
 export type LanguageCode = 'en' | 'fr' | 'zh' | 'ja' | 'vi';
 
 export type ForeignLanguageCode = Exclude<LanguageCode, 'vi'>;
@@ -558,8 +561,14 @@ export interface AppSettings {
   enableTts: boolean;
   ttsVoice: string;
   ttsRate: number;
+  speechPacePreset: SpeechPacePreset;
+  silencePauseMs: number;
+  maxUtteranceMs: number;
+  noiseSensitivity: NoiseSensitivity;
   fontSizePx: number;
   ledTheme: 'dark' | 'light';
+  displayPrefs: DisplayPreferences;
+  customDisplayPresets?: DisplayPreset[];
   saveHistoryLocally: boolean;
   allowClientKeyOverride: boolean;
   providers: Record<AIProviderId, ProviderConfigStatus>;
@@ -591,6 +600,9 @@ export type WsClientMessage =
       translationProvider?: AIProviderId;
       activeCategoryIds: string[];
       enableTts: boolean;
+      silencePauseMs?: number;
+      maxUtteranceMs?: number;
+      noiseSensitivity?: NoiseSensitivity;
       clientApiKeys?: Partial<Record<AIProviderId, string>>;
       clientBaseUrl?: string;
       clientModel?: string;
@@ -599,6 +611,12 @@ export type WsClientMessage =
       type: 'session.update_direction';
       sourceLang: LanguageCode;
       targetLang: LanguageCode;
+    }
+  | {
+      type: 'session.update_audio_config';
+      silencePauseMs?: number;
+      maxUtteranceMs?: number;
+      noiseSensitivity?: NoiseSensitivity;
     }
   | {
       type: 'audio.chunk';

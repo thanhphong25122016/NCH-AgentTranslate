@@ -1,6 +1,6 @@
 {
   "name": "@nch/desktop",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "description": "Tauri 2.0 desktop wrapper for Windows (.exe/.msi) and macOS (.dmg)",
   "scripts": {

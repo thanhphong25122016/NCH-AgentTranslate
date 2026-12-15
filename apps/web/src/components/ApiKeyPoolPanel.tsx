@@ -714,7 +714,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     Các cổng ngoài như <code>kingofapi.store</code> thường chặn kết nối trực tiếp từ
                     trình duyệt (lỗi CORS <code>Failed to fetch</code>). Để dùng{' '}
                     <strong>KingOfAPI không bị chặn CORS</strong>, bạn chỉ cần mở bằng{' '}
-                    <strong>Ứng dụng cài đặt Windows (.exe) hoặc Android (.apk) v1.5.0</strong>!
+                    <strong>Ứng dụng cài đặt Windows (.exe) hoặc Android (.apk) v1.6.0</strong>!
                   </div>
                   <a
                     href={RELEASES_URL}
@@ -723,7 +723,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     className="btn btn--primary btn--sm"
                     style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
                   >
-                    <Download size={13} /> Tải bản Windows / APK v1.5.0
+                    <Download size={13} /> Tải bản Windows / APK v1.6.0
                   </a>
                 </div>
               )}
@@ -1159,7 +1159,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                   rel="noreferrer"
                   style={{ color: '#1d4ed8', fontWeight: 700 }}
                 >
-                  bản Windows (.exe) hoặc Android (.apk) v1.5.0
+                  bản Windows (.exe) hoặc Android (.apk) v1.6.0
                 </a>{' '}
                 hoặc nhập địa chỉ Máy chủ nội bộ ở phía trên.
               </>

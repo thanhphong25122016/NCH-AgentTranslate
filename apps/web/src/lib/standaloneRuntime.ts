@@ -6,23 +6,30 @@ import {
   buildModelsDiscoveryUrl,
   buildOpenAIChatUrl,
   buildVerbatimTranscriptionPrompt,
+  cellValueToString,
+  clampSpeechTimingConfig,
   classifyFailoverError,
+  DEFAULT_DISPLAY_PREFERENCES,
+  GLOSSARY_EXCEL_HEADERS,
+  GLOSSARY_TEMPLATE_ROWS,
   hasThirdPartyGatewayConfig,
   isGemini4TextModel,
   LANGUAGES,
   matchGlossaryTerms,
-  MAX_GLOSSARY_ABBR_LENGTH,
-  MAX_GLOSSARY_CELL_LENGTH,
-  MAX_GLOSSARY_FILE_BYTES,
+  MAX_GLOSSARY_COLS,
   MAX_GLOSSARY_ROWS,
   neutralizeSpreadsheetFormula,
   normalizeClaudeModel,
+  normalizeDisplayPreferences,
   normalizeGeminiModel,
+  parseCsvMatrix,
+  parseGlossaryMatrix,
   resolveEffectiveApiFormat,
-  sanitizeImportedSpreadsheetCell,
+  sanitizeCustomDisplayPresets,
   sanitizeVerbatimTranscript,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
+  validateGlossaryFileEnvelope,
   validatePasswordPolicy,
   type AIProviderId,
   type ApiFormat,
@@ -34,6 +41,8 @@ import {
   type AuthStatusResponse,
   type ConferenceSession,
   type ContributionStatus,
+  type DisplayPreferences,
+  type DisplayPreset,
   type ForeignLanguageCode,
   type GlossaryCategory,
   type GlossaryContribution,
@@ -41,10 +50,12 @@ import {
   type LanguageCode,
   type ManagedApiKey,
   type MatchedGlossaryTerm,
+  type NoiseSensitivity,
   type ProviderConfigStatus,
   type ProviderPoolCount,
   type ResolvedApiFormat,
   type SessionMode,
+  type SpeechPacePreset,
   type TranscriptSegment,
   type UserAccount,
   type UserRole,
@@ -101,8 +112,14 @@ interface StandaloneSettingsDoc {
   enableTts: boolean;
   ttsVoice: string;
   ttsRate: number;
+  speechPacePreset: SpeechPacePreset;
+  silencePauseMs: number;
+  maxUtteranceMs: number;
+  noiseSensitivity: NoiseSensitivity;
   fontSizePx: number;
   ledTheme: 'dark' | 'light';
+  displayPrefs: DisplayPreferences;
+  customDisplayPresets: DisplayPreset[];
   saveHistoryLocally: boolean;
   allowClientKeyOverride: boolean;
   providers: Record<AIProviderId, StandaloneProviderSecret>;
@@ -186,8 +203,14 @@ function createDefaultSettings(): StandaloneSettingsDoc {
     enableTts: false,
     ttsVoice: 'default',
     ttsRate: 1.0,
+    speechPacePreset: 'balanced',
+    silencePauseMs: 1050,
+    maxUtteranceMs: 13000,
+    noiseSensitivity: 'normal',
     fontSizePx: 26,
     ledTheme: 'dark',
+    displayPrefs: { ...DEFAULT_DISPLAY_PREFERENCES },
+    customDisplayPresets: [],
     saveHistoryLocally: true,
     allowClientKeyOverride: true,
     providers,
@@ -383,7 +406,32 @@ function getSettingsDoc(): StandaloneSettingsDoc {
   if (!mergedProviders.claude.baseUrl?.trim()) {
     mergedProviders.claude.model = normalizeClaudeModel(prevClaudeModel);
   }
-  const nextDoc: StandaloneSettingsDoc = { ...defaults, ...stored, providers: mergedProviders };
+  const timing = clampSpeechTimingConfig({
+    speechPacePreset: stored.speechPacePreset ?? defaults.speechPacePreset,
+    silencePauseMs: stored.silencePauseMs ?? defaults.silencePauseMs,
+    maxUtteranceMs: stored.maxUtteranceMs ?? defaults.maxUtteranceMs,
+    noiseSensitivity: stored.noiseSensitivity ?? defaults.noiseSensitivity,
+    ttsRate: stored.ttsRate ?? defaults.ttsRate,
+  });
+  const displayPrefs = normalizeDisplayPreferences(stored.displayPrefs, {
+    fontSizePx: stored.fontSizePx ?? defaults.fontSizePx,
+    ledTheme: stored.ledTheme ?? defaults.ledTheme,
+  });
+  const customDisplayPresets = sanitizeCustomDisplayPresets(stored.customDisplayPresets);
+  const nextDoc: StandaloneSettingsDoc = {
+    ...defaults,
+    ...stored,
+    speechPacePreset: timing.speechPacePreset,
+    silencePauseMs: timing.silencePauseMs,
+    maxUtteranceMs: timing.maxUtteranceMs,
+    noiseSensitivity: timing.noiseSensitivity,
+    ttsRate: timing.ttsRate,
+    fontSizePx: displayPrefs.cabinFontSizePx,
+    ledTheme: displayPrefs.ledColorPreset === 'light_ink' ? 'light' : 'dark',
+    displayPrefs,
+    customDisplayPresets,
+    providers: mergedProviders,
+  };
   if (
     mergedProviders.gemini.model !== prevGeminiModel ||
     mergedProviders.gemini.sttModel !== prevGeminiStt ||
@@ -621,7 +669,7 @@ function wrapDirectFetchError(err: unknown, url: string, customBaseUrl?: string)
     customBaseUrl?.trim()
   ) {
     return new Error(
-      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.5.0 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
+      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.6.0 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
     );
   }
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {
@@ -1243,106 +1291,42 @@ function escapeCsv(val: string): string {
   return safe;
 }
 
-function parseCsvRows(text: string, defaultLang: ForeignLanguageCode): Array<{
-  language: ForeignLanguageCode;
-  sourceTerm: string;
-  vietnameseTerm: string;
-  abbreviation?: string;
-  notes?: string;
-}> {
-  if (text.includes('\0')) {
-    throw new Error('File tải lên không phải định dạng CSV văn bản UTF-8 hợp lệ.');
-  }
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim());
-  if (lines.length < 2) return [];
-  if (lines.length - 1 > MAX_GLOSSARY_ROWS) {
-    throw new Error(
-      `File vượt quá giới hạn tối đa ${MAX_GLOSSARY_ROWS} dòng thuật ngữ mỗi lần nhập. Vui lòng chia nhỏ file.`
-    );
-  }
-  const parseLine = (line: string): string[] => {
-    const out: string[] = [];
-    let cur = '';
-    let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (inQuotes) {
-        if (ch === '"' && line[i + 1] === '"') {
-          cur += '"';
-          i++;
-        } else if (ch === '"') {
-          inQuotes = false;
-        } else {
-          cur += ch;
-        }
-      } else if (ch === '"') {
-        inQuotes = true;
-      } else if (ch === ',' || ch === ';') {
-        out.push(cur.trim());
-        cur = '';
-      } else {
-        cur += ch;
-      }
-    }
-    out.push(cur.trim());
-    return out;
-  };
+const XLSX_MIME =
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-  const headers = parseLine(lines[0]).map((h) => h.toLowerCase());
-  const colIdx = (keys: string[]) =>
-    headers.findIndex((h) => keys.some((k) => h === k || h.includes(k)));
-  const iLang = colIdx(['ngôn ngữ', 'ngon ngu', 'lang', 'language']);
-  const iSrc = colIdx(['thuật ngữ gốc', 'thuat ngu goc', 'source', 'term', 'từ gốc']);
-  const iVi = colIdx(['tiếng việt', 'tieng viet', 'bản dịch', 'vietnamese', 'translation']);
-  const iAbbr = colIdx(['viết tắt', 'viet tat', 'abbr']);
-  const iNotes = colIdx(['ghi chú', 'ghi chu', 'note']);
-
-  const normLang = (raw: string): ForeignLanguageCode => {
-    const c = raw.toLowerCase();
-    if (c.startsWith('fr') || c.includes('pháp')) return 'fr';
-    if (c.startsWith('zh') || c.startsWith('cn') || c.includes('trung')) return 'zh';
-    if (c.startsWith('ja') || c.startsWith('jp') || c.includes('nhật')) return 'ja';
-    if (c.startsWith('en') || c.includes('anh')) return 'en';
-    return defaultLang;
-  };
-
-  const rows: Array<{
-    language: ForeignLanguageCode;
+async function buildBrowserGlossaryWorkbookBlob(
+  sheetName: string,
+  rows: ReadonlyArray<{
+    language: string;
     sourceTerm: string;
     vietnameseTerm: string;
-    abbreviation?: string;
-    notes?: string;
-  }> = [];
+    abbreviation: string;
+    notes: string;
+  }>
+): Promise<Blob> {
+  const mod = await import('write-excel-file/browser');
+  const writeXlsxFile = mod.default;
+  const headerStyle = {
+    fontWeight: 'bold' as const,
+    textColor: '#FFFFFF',
+    backgroundColor: '#0F766E',
+  };
 
-  for (let i = 1; i < lines.length; i++) {
-    const cols = parseLine(lines[i]);
-    const src = sanitizeImportedSpreadsheetCell(
-      iSrc >= 0 ? cols[iSrc] ?? '' : cols[1] ?? '',
-      MAX_GLOSSARY_CELL_LENGTH
-    );
-    const vi = sanitizeImportedSpreadsheetCell(
-      iVi >= 0 ? cols[iVi] ?? '' : cols[2] ?? '',
-      MAX_GLOSSARY_CELL_LENGTH
-    );
-    if (!src || !vi) continue;
-    const rawLang = iLang >= 0 ? sanitizeImportedSpreadsheetCell(cols[iLang] ?? '', 64) : '';
-    const abbr = sanitizeImportedSpreadsheetCell(
-      iAbbr >= 0 ? cols[iAbbr] ?? '' : cols[3] ?? '',
-      MAX_GLOSSARY_ABBR_LENGTH
-    );
-    const notes = sanitizeImportedSpreadsheetCell(
-      iNotes >= 0 ? cols[iNotes] ?? '' : cols[4] ?? '',
-      MAX_GLOSSARY_CELL_LENGTH
-    );
-    rows.push({
-      language: rawLang ? normLang(rawLang) : defaultLang,
-      sourceTerm: src,
-      vietnameseTerm: vi,
-      abbreviation: abbr || undefined,
-      notes: notes || undefined,
-    });
-  }
-  return rows;
+  const sheetData = [
+    GLOSSARY_EXCEL_HEADERS.map((label) => ({ type: String, value: label, ...headerStyle })),
+    ...rows.map((r) => [
+      { type: String, value: neutralizeSpreadsheetFormula(r.language) },
+      { type: String, value: neutralizeSpreadsheetFormula(r.sourceTerm) },
+      { type: String, value: neutralizeSpreadsheetFormula(r.vietnameseTerm) },
+      { type: String, value: neutralizeSpreadsheetFormula(r.abbreviation) },
+      { type: String, value: neutralizeSpreadsheetFormula(r.notes) },
+    ]),
+  ];
+
+  return writeXlsxFile(sheetData, {
+    sheet: sheetName,
+    columns: [{ width: 22 }, { width: 36 }, { width: 42 }, { width: 16 }, { width: 48 }],
+  }).toBlob();
 }
 
 export const standaloneStore = {
@@ -1650,8 +1634,14 @@ export const standaloneStore = {
       enableTts: doc.enableTts,
       ttsVoice: doc.ttsVoice,
       ttsRate: doc.ttsRate,
+      speechPacePreset: doc.speechPacePreset,
+      silencePauseMs: doc.silencePauseMs,
+      maxUtteranceMs: doc.maxUtteranceMs,
+      noiseSensitivity: doc.noiseSensitivity,
       fontSizePx: doc.fontSizePx,
       ledTheme: doc.ledTheme,
+      displayPrefs: doc.displayPrefs,
+      customDisplayPresets: doc.customDisplayPresets,
       saveHistoryLocally: doc.saveHistoryLocally,
       allowClientKeyOverride: true,
       providers,
@@ -1663,6 +1653,8 @@ export const standaloneStore = {
     const user = await this.requireAuth(token);
     const doc = getSettingsDoc();
     const p = patch as Partial<StandaloneSettingsDoc> & {
+      displayPrefs?: Partial<DisplayPreferences>;
+      customDisplayPresets?: DisplayPreset[];
       providerUpdates?: Partial<
         Record<
           AIProviderId,
@@ -1688,8 +1680,53 @@ export const standaloneStore = {
     if (p.translationProvider) doc.translationProvider = p.translationProvider;
     if (p.summaryProvider) doc.summaryProvider = p.summaryProvider;
     if (typeof p.enableTts === 'boolean') doc.enableTts = p.enableTts;
-    if (typeof p.fontSizePx === 'number') doc.fontSizePx = p.fontSizePx;
-    if (p.ledTheme) doc.ledTheme = p.ledTheme;
+    if (typeof p.ttsVoice === 'string') doc.ttsVoice = p.ttsVoice.trim() || 'default';
+    if (
+      p.speechPacePreset !== undefined ||
+      p.silencePauseMs !== undefined ||
+      p.maxUtteranceMs !== undefined ||
+      p.noiseSensitivity !== undefined ||
+      p.ttsRate !== undefined
+    ) {
+      const presetChangedToNamed =
+        p.speechPacePreset &&
+        p.speechPacePreset !== 'custom' &&
+        p.silencePauseMs === undefined &&
+        p.maxUtteranceMs === undefined;
+      const timing = clampSpeechTimingConfig({
+        speechPacePreset: p.speechPacePreset ?? doc.speechPacePreset,
+        silencePauseMs: presetChangedToNamed ? undefined : (p.silencePauseMs ?? doc.silencePauseMs),
+        maxUtteranceMs: presetChangedToNamed ? undefined : (p.maxUtteranceMs ?? doc.maxUtteranceMs),
+        noiseSensitivity: p.noiseSensitivity ?? doc.noiseSensitivity,
+        ttsRate: p.ttsRate ?? doc.ttsRate,
+      });
+      doc.speechPacePreset = timing.speechPacePreset;
+      doc.silencePauseMs = timing.silencePauseMs;
+      doc.maxUtteranceMs = timing.maxUtteranceMs;
+      doc.noiseSensitivity = timing.noiseSensitivity;
+      doc.ttsRate = timing.ttsRate;
+    }
+    if (p.displayPrefs || typeof p.fontSizePx === 'number' || p.ledTheme) {
+      const nextDisplayInput: Partial<DisplayPreferences> = {
+        ...doc.displayPrefs,
+        ...(p.displayPrefs ?? {}),
+      };
+      if (typeof p.fontSizePx === 'number' && p.displayPrefs?.cabinFontSizePx === undefined) {
+        nextDisplayInput.cabinFontSizePx = p.fontSizePx;
+      }
+      if (p.ledTheme && p.displayPrefs?.ledColorPreset === undefined) {
+        nextDisplayInput.ledColorPreset = p.ledTheme === 'light' ? 'light_ink' : 'dark_white';
+      }
+      doc.displayPrefs = normalizeDisplayPreferences(nextDisplayInput, {
+        fontSizePx: doc.fontSizePx,
+        ledTheme: doc.ledTheme,
+      });
+      doc.fontSizePx = doc.displayPrefs.cabinFontSizePx;
+      doc.ledTheme = doc.displayPrefs.ledColorPreset === 'light_ink' ? 'light' : 'dark';
+    }
+    if (Array.isArray(p.customDisplayPresets)) {
+      doc.customDisplayPresets = sanitizeCustomDisplayPresets(p.customDisplayPresets);
+    }
     if (typeof p.saveHistoryLocally === 'boolean') doc.saveHistoryLocally = p.saveHistoryLocally;
 
     if (p.providerUpdates) {
@@ -2276,32 +2313,37 @@ export const standaloneStore = {
     return { ok: true };
   },
 
-  async importGlossaryCsv(
+  async importGlossarySpreadsheet(
     token: string,
     file: File,
     categoryId: string,
     defaultLang: ForeignLanguageCode
   ): Promise<{ ok: boolean; totalParsed: number; inserted: number; updated: number; skipped: number }> {
     const actor = await this.requireRole(token, ['admin', 'editor']);
-    if (!file.name.toLowerCase().endsWith('.csv')) {
-      throw new Error(
-        'Ở chế độ chạy độc lập trên trình duyệt GitHub Pages, vui lòng lưu file Excel dưới dạng CSV (UTF-8) để nhập. (Định dạng .xlsx được hỗ trợ trực tiếp khi cài Máy chủ Ubuntu/Windows.)'
-      );
+    const arrayBuffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuffer);
+    const kind = validateGlossaryFileEnvelope(bytes, file.name);
+
+    let matrix: string[][];
+    if (kind === 'xlsx') {
+      const { readSheet } = await import('read-excel-file/browser');
+      const rawRows = await readSheet(bytes, 1, { worker: false });
+      if (rawRows.length > MAX_GLOSSARY_ROWS + 1) {
+        throw new Error(
+          `File vượt quá giới hạn tối đa ${MAX_GLOSSARY_ROWS} dòng thuật ngữ mỗi lần nhập. Vui lòng chia nhỏ file.`
+        );
+      }
+      matrix = rawRows.map((r) => r.slice(0, MAX_GLOSSARY_COLS).map(cellValueToString));
+    } else {
+      const text = new TextDecoder('utf-8').decode(bytes);
+      matrix = parseCsvMatrix(text);
     }
-    if (file.size === 0) {
-      throw new Error('File tải lên trống, không có dữ liệu thuật ngữ.');
-    }
-    if (file.size > MAX_GLOSSARY_FILE_BYTES) {
-      throw new Error(
-        `File từ điển vượt quá giới hạn dung lượng an toàn (tối đa ${Math.round(
-          MAX_GLOSSARY_FILE_BYTES / (1024 * 1024)
-        )} MB).`
-      );
-    }
-    const text = await file.text();
-    const parsed = parseCsvRows(text, defaultLang);
+
+    const parsed = parseGlossaryMatrix(matrix, defaultLang);
     if (parsed.length === 0) {
-      throw new Error('Không đọc được dòng thuật ngữ hợp lệ trong file CSV.');
+      throw new Error(
+        'Không đọc được dòng thuật ngữ hợp lệ trong file Excel (.xlsx) / CSV. Hãy kiểm tra đúng tên cột theo file mẫu.'
+      );
     }
     const terms = readJson<GlossaryTerm[]>('terms', []);
     const now = new Date().toISOString();
@@ -2342,15 +2384,27 @@ export const standaloneStore = {
     return { ok: true, totalParsed: parsed.length, inserted, updated, skipped: 0 };
   },
 
-  downloadGlossaryTemplateCsv(): void {
-    const lines = [
-      'Ngôn ngữ (en/fr/zh/ja),Thuật ngữ gốc,Bản dịch Tiếng Việt,Viết tắt,Ghi chú lâm sàng',
-      'en,Tetralogy of Fallot,Tứ chứng Fallot,TOF,Tim bẩm sinh tím',
-      'fr,Réanimation pédiatrique,Hồi sức tích cực Nhi khoa (PICU),PICU,Khoa hồi sức nhi',
-      'zh,体外膜肺氧合,Trao đổi oxy qua màng ngoài cơ thể (ECMO),ECMO,Hỗ trợ tim phổi nhân tạo',
-      'ja,川崎病,Bệnh Kawasaki,,Viêm mạch máu hệ thống cấp ở trẻ em',
-    ].join('\n');
-    triggerDownload('NCH-Mau-TuDien-YKhoa.csv', `\uFEFF${lines}`, 'text/csv;charset=utf-8');
+  async downloadGlossaryTemplateExcel(): Promise<void> {
+    const blob = await buildBrowserGlossaryWorkbookBlob('Mau_TuDien_YKhoa', GLOSSARY_TEMPLATE_ROWS);
+    triggerDownload('NCH-Mau-TuDien-YKhoa.xlsx', blob, XLSX_MIME);
+  },
+
+  async downloadGlossaryExportExcel(
+    categoryId?: string,
+    language?: ForeignLanguageCode
+  ): Promise<void> {
+    const terms = await this.listTerms({ categoryId, language });
+    const blob = await buildBrowserGlossaryWorkbookBlob(
+      'TuDienYKhoa',
+      terms.map((t) => ({
+        language: t.language,
+        sourceTerm: t.sourceTerm,
+        vietnameseTerm: t.vietnameseTerm,
+        abbreviation: t.abbreviation ?? '',
+        notes: t.notes ?? '',
+      }))
+    );
+    triggerDownload('NCH-TuDien-YKhoa.xlsx', blob, XLSX_MIME);
   },
 
   async downloadGlossaryExportCsv(categoryId?: string, language?: ForeignLanguageCode): Promise<void> {
