@@ -2,18 +2,24 @@ import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
 import {
   clampSpeechTimingConfig,
+  clampSttSlowThresholdMs,
   classifyFailoverError,
   getNoiseSensitivityThresholds,
+  isValidTranslationQualityMode,
   matchGlossaryTerms,
   NOISE_SENSITIVITY_CONFIG,
+  sanitizeSessionHotwords,
+  TRANSLATION_QUALITY_MODES,
   type AIProviderId,
   type EngineMode,
   type GlossaryTerm,
   type LanguageCode,
   type NoiseSensitivity,
+  type RecentContextSegment,
   type SessionMode,
   type SttProviderId,
   type TranscriptSegment,
+  type TranslationQualityMode,
   type UserAccount,
   type WsClientMessage,
   type WsServerMessage,
@@ -40,7 +46,14 @@ interface ActiveInterpreterState {
   engineMode: EngineMode;
   liveProvider: 'gemini' | 'openai';
   sttProvider: SttProviderId;
+  groqSttEnabled: boolean;
+  groqSttAutoFallback: boolean;
+  sttSlowThresholdMs: number;
   translationProvider: AIProviderId;
+  translationQualityMode: TranslationQualityMode;
+  singlePassGeminiAudio: boolean;
+  sessionHotwords: string;
+  recentContext: RecentContextSegment[];
   enableTts: boolean;
   silencePauseMs: number;
   maxUtteranceMs: number;
@@ -73,6 +86,20 @@ export function attachWebSocketHandler(
     if (socket.readyState === 1) {
       socket.send(JSON.stringify(msg));
     }
+  };
+
+  const publishPartial = (sourceText: string, translatedText: string, src?: LanguageCode, dst?: LanguageCode) => {
+    if (!active) return;
+    const partialMsg: Extract<WsServerMessage, { type: 'transcript.partial' }> = {
+      type: 'transcript.partial',
+      sessionId: active.sessionId,
+      sourceText,
+      translatedText,
+      sourceLang: src ?? active.sourceLang,
+      targetLang: dst ?? active.targetLang,
+    };
+    send(partialMsg);
+    roomManager.publishPartial(active.roomCode, partialMsg);
   };
 
   const getCandidateAuthList = (provider: AIProviderId): ProviderAuth[] => {
@@ -131,6 +158,12 @@ export function attachWebSocketHandler(
       matchedTerms,
     };
 
+    // Maintain a rolling 2-sentence context window for coherent multi-segment translation
+    active.recentContext = [
+      ...active.recentContext.slice(-1),
+      { sourceText: segment.sourceText, translatedText: segment.translatedText },
+    ];
+
     const settings = db.getPublicSettings(active.user);
     if (settings.saveHistoryLocally) {
       db.addSegment(segment);
@@ -140,17 +173,29 @@ export function attachWebSocketHandler(
     roomManager.publishSegment(active.roomCode, segment);
   };
 
-  const flushBufferedAudio = async (force = false, speakerLabel?: string) => {
+  const flushBufferedAudio = async (
+    force = false,
+    speakerLabel?: string,
+    retainOverlap = false
+  ) => {
     if (!active || active.flushingAudio || active.pcmBuffers.length === 0) return;
 
-    // Wait for at least ~1.2s of audio unless forced
-    const minBytes = active.pcmSampleRate * 2 * 1.2;
+    // Wait for at least ~1.0s of audio unless forced
+    const minBytes = active.pcmSampleRate * 2 * 1.0;
     if (!force && active.pcmBytesQueued < minBytes) return;
 
     active.flushingAudio = true;
     const combined = Buffer.concat(active.pcmBuffers);
-    active.pcmBuffers = [];
-    active.pcmBytesQueued = 0;
+    if (retainOverlap) {
+      // Retain ~260ms tail overlap on hard-cap splits so boundary syllables are never lost
+      const overlapBytes = Math.min(combined.length, Math.round(active.pcmSampleRate * 2 * 0.26));
+      const tail = overlapBytes > 0 ? Buffer.from(combined.subarray(combined.length - overlapBytes)) : null;
+      active.pcmBuffers = tail ? [tail] : [];
+      active.pcmBytesQueued = tail ? tail.length : 0;
+    } else {
+      active.pcmBuffers = [];
+      active.pcmBytesQueued = 0;
+    }
 
     try {
       const rms = computePcm16Rms(combined);
@@ -159,16 +204,27 @@ export function attachWebSocketHandler(
         return; // Skip ambient noise / silence
       }
 
-      const sttProviderChoice: 'gemini' | 'openai' =
-        active.sttProvider === 'openai' ? 'openai' : 'gemini';
-      const sttCandidates = getCandidateAuthList(sttProviderChoice);
+      const groqCandidates = active.groqSttEnabled ? getCandidateAuthList('groq') : [];
+      let sttProviderChoice: 'gemini' | 'openai' | 'groq' =
+        active.sttProvider === 'groq' && active.groqSttEnabled && groqCandidates.length > 0
+          ? 'groq'
+          : active.sttProvider === 'openai'
+            ? 'openai'
+            : 'gemini';
+
+      let sttCandidates = getCandidateAuthList(sttProviderChoice);
+      // If selected primary STT has no keys but Groq Whisper is enabled & has keys, automatically use Groq
+      if (sttCandidates.length === 0 && active.groqSttEnabled && groqCandidates.length > 0) {
+        sttProviderChoice = 'groq';
+        sttCandidates = groqCandidates;
+      }
       const transCandidates = getCandidateAuthList(active.translationProvider);
 
       if (sttCandidates.length === 0) {
         send({
           type: 'status',
           level: 'warning',
-          message: `Chưa có API Key cho ${sttProviderChoice.toUpperCase()} (cả trong API User bổ sung lẫn API Quản trị mặc định).`,
+          message: `Chưa có API Key cho bộ nghe ${sttProviderChoice.toUpperCase()} (cả trong API User bổ sung lẫn API Quản trị mặc định).`,
         });
         return;
       }
@@ -182,7 +238,20 @@ export function attachWebSocketHandler(
         return;
       }
 
+      const groqFallbackAuth =
+        active.groqSttEnabled &&
+        active.groqSttAutoFallback &&
+        sttProviderChoice !== 'groq' &&
+        groqCandidates.length > 0
+          ? groqCandidates[0]
+          : undefined;
+
       const sameProvider = sttProviderChoice === active.translationProvider;
+      const contextSnapshot = [...active.recentContext];
+      const hotwordsSnapshot = active.sessionHotwords;
+      const qualitySnapshot = active.translationQualityMode;
+      const singlePassSnapshot = active.singlePassGeminiAudio;
+      const slowThresholdSnapshot = active.sttSlowThresholdMs;
 
       const execResult = sameProvider
         ? await executeWithKeyPoolFailover({
@@ -191,11 +260,18 @@ export function attachWebSocketHandler(
               processAudioChunkPipeline({
                 sttAuth: auth,
                 translationAuth: auth,
+                groqFallbackAuth,
+                sttSlowThresholdMs: slowThresholdSnapshot,
+                singlePassGeminiAudio: singlePassSnapshot,
                 pcm16: combined,
                 sampleRate: active!.pcmSampleRate,
                 sourceLang: active!.sourceLang,
                 targetLang: active!.targetLang,
                 glossaryTerms: active!.glossaryTerms,
+                hotwords: hotwordsSnapshot,
+                recentContext: contextSnapshot,
+                qualityMode: qualitySnapshot,
+                onPartial: (src, dst) => publishPartial(src, dst),
               }),
             onSuccess: (keyId) => db.markApiKeySuccess(keyId),
             onFailover: (keyId, msg, kind) => db.markApiKeyFailure(keyId, msg, kind),
@@ -209,11 +285,18 @@ export function attachWebSocketHandler(
                   processAudioChunkPipeline({
                     sttAuth,
                     translationAuth: transAuth,
+                    groqFallbackAuth,
+                    sttSlowThresholdMs: slowThresholdSnapshot,
+                    singlePassGeminiAudio: false,
                     pcm16: combined,
                     sampleRate: active!.pcmSampleRate,
                     sourceLang: active!.sourceLang,
                     targetLang: active!.targetLang,
                     glossaryTerms: active!.glossaryTerms,
+                    hotwords: hotwordsSnapshot,
+                    recentContext: contextSnapshot,
+                    qualityMode: qualitySnapshot,
+                    onPartial: (src, dst) => publishPartial(src, dst),
                   }),
                 onSuccess: (keyId) => db.markApiKeySuccess(keyId),
                 onFailover: (keyId, msg, kind) => db.markApiKeyFailure(keyId, msg, kind),
@@ -234,6 +317,18 @@ export function attachWebSocketHandler(
       }
 
       const result = execResult.result;
+      if (result.usedGroqFallback) {
+        if (groqFallbackAuth?.keyId) db.markApiKeySuccess(groqFallbackAuth.keyId);
+        send({
+          type: 'status',
+          level: 'info',
+          message:
+            result.fallbackReason === 'slow'
+              ? `STT chính phản hồi chậm (>${(slowThresholdSnapshot / 1000).toFixed(1)}s) — đã tự động chuyển sang Groq Whisper siêu tốc!`
+              : 'STT chính đang quá tải/lỗi — đã tự động chuyển sang Groq Whisper siêu tốc!',
+        });
+      }
+
       if (result.sourceText || result.translatedText) {
         emitFinalSegment({
           sourceText: result.sourceText,
@@ -523,7 +618,25 @@ export function attachWebSocketHandler(
           engineMode,
           liveProvider,
           sttProvider,
+          groqSttEnabled:
+            typeof msg.groqSttEnabled === 'boolean' ? msg.groqSttEnabled : settings.groqSttEnabled,
+          groqSttAutoFallback:
+            typeof msg.groqSttAutoFallback === 'boolean'
+              ? msg.groqSttAutoFallback
+              : settings.groqSttAutoFallback,
+          sttSlowThresholdMs: clampSttSlowThresholdMs(
+            msg.sttSlowThresholdMs ?? settings.sttSlowThresholdMs
+          ),
           translationProvider,
+          translationQualityMode: isValidTranslationQualityMode(msg.translationQualityMode)
+            ? msg.translationQualityMode
+            : settings.translationQualityMode,
+          singlePassGeminiAudio:
+            typeof msg.singlePassGeminiAudio === 'boolean'
+              ? msg.singlePassGeminiAudio
+              : settings.singlePassGeminiAudio,
+          sessionHotwords: sanitizeSessionHotwords(msg.sessionHotwords ?? settings.sessionHotwords),
+          recentContext: [],
           enableTts: msg.enableTts,
           silencePauseMs: audioCfg.silencePauseMs,
           maxUtteranceMs: audioCfg.maxUtteranceMs,
@@ -547,15 +660,30 @@ export function attachWebSocketHandler(
 
         const bridgeResult = startLiveBridgeIfApplicable();
 
-        // Background flush loop for Expert Pipeline or Live fallback chunked audio (wait for natural pause!)
+        // Background flush loop with Soft-Boundary Window + 260ms hard-cap overlap:
+        // Once past 65% of maxUtteranceMs, split cleanly on any natural 240-450ms breath pause
+        // instead of waiting for maxUtteranceMs and hard-chopping mid-word!
         active.flushInterval = setInterval(() => {
           if (!active || active.liveConnected || active.pcmBuffers.length === 0) return;
           const elapsedSinceVoice = Date.now() - active.lastVoiceAt;
           const maxUtteranceBytes = active.pcmSampleRate * 2 * (active.maxUtteranceMs / 1000);
-          if (active.pcmBytesQueued >= maxUtteranceBytes || elapsedSinceVoice >= active.silencePauseMs) {
-            void flushBufferedAudio(false);
+          const softWindowBytes = maxUtteranceBytes * 0.65;
+          const softPauseMs = Math.min(
+            active.silencePauseMs,
+            Math.max(240, Math.round(active.silencePauseMs * 0.3))
+          );
+
+          if (elapsedSinceVoice >= active.silencePauseMs) {
+            void flushBufferedAudio(false, undefined, false);
+          } else if (
+            active.pcmBytesQueued >= softWindowBytes &&
+            elapsedSinceVoice >= softPauseMs
+          ) {
+            void flushBufferedAudio(false, undefined, false);
+          } else if (active.pcmBytesQueued >= maxUtteranceBytes) {
+            void flushBufferedAudio(false, undefined, true);
           }
-        }, 250);
+        }, 200);
 
         send({
           type: 'session.ready',
@@ -614,13 +742,58 @@ export function attachWebSocketHandler(
         break;
       }
 
+      case 'session.update_runtime_config': {
+        if (!active) return;
+        const changes: string[] = [];
+        if (msg.sttProvider) {
+          active.sttProvider = msg.sttProvider;
+          changes.push(`STT: ${msg.sttProvider.toUpperCase()}`);
+        }
+        if (typeof msg.groqSttEnabled === 'boolean') {
+          active.groqSttEnabled = msg.groqSttEnabled;
+          changes.push(`Groq Whisper: ${msg.groqSttEnabled ? 'Bật' : 'Tắt'}`);
+        }
+        if (typeof msg.groqSttAutoFallback === 'boolean') {
+          active.groqSttAutoFallback = msg.groqSttAutoFallback;
+        }
+        if (typeof msg.sttSlowThresholdMs === 'number') {
+          active.sttSlowThresholdMs = clampSttSlowThresholdMs(msg.sttSlowThresholdMs);
+        }
+        if (msg.translationProvider) {
+          active.translationProvider = msg.translationProvider;
+          changes.push(`Dịch: ${msg.translationProvider.toUpperCase()}`);
+        }
+        if (isValidTranslationQualityMode(msg.translationQualityMode)) {
+          active.translationQualityMode = msg.translationQualityMode;
+          const spec = TRANSLATION_QUALITY_MODES[msg.translationQualityMode];
+          changes.push(`Chế độ dịch: ${spec.shortLabelVi} (${spec.badgeModelVi})`);
+        }
+        if (typeof msg.singlePassGeminiAudio === 'boolean') {
+          active.singlePassGeminiAudio = msg.singlePassGeminiAudio;
+        }
+        if (typeof msg.sessionHotwords === 'string') {
+          active.sessionHotwords = sanitizeSessionHotwords(msg.sessionHotwords);
+          changes.push(
+            active.sessionHotwords ? 'Đã cập nhật từ khóa / tên riêng phiên' : 'Đã xóa từ khóa phiên'
+          );
+        }
+        if (changes.length > 0) {
+          send({
+            type: 'status',
+            level: 'info',
+            message: `Cập nhật nóng: ${changes.join(' · ')}.`,
+          });
+        }
+        break;
+      }
+
       case 'audio.chunk': {
         if (!active) return;
         if (active.liveBridge && active.liveConnected) {
           active.liveBridge.sendAudioChunk(msg.pcm16Base64);
           return;
         }
-        // Buffer PCM16 chunks for Expert Pipeline (Gemini / OpenAI STT -> Any LLM)
+        // Buffer PCM16 chunks for Expert Pipeline (Groq / Gemini / OpenAI STT -> Any LLM)
         const buf = Buffer.from(msg.pcm16Base64, 'base64');
         active.pcmSampleRate = msg.sampleRate || 16000;
         active.pcmBuffers.push(buf);
@@ -650,16 +823,7 @@ export function attachWebSocketHandler(
         const targetLang = msg.targetLang ?? active.targetLang;
 
         if (!msg.isFinal) {
-          const partialMsg: Extract<WsServerMessage, { type: 'transcript.partial' }> = {
-            type: 'transcript.partial',
-            sessionId: active.sessionId,
-            sourceText: msg.text,
-            translatedText: '',
-            sourceLang,
-            targetLang,
-          };
-          send(partialMsg);
-          roomManager.publishPartial(active.roomCode, partialMsg);
+          publishPartial(msg.text, '', sourceLang, targetLang);
           return;
         }
 
@@ -676,6 +840,11 @@ export function attachWebSocketHandler(
         }
 
         try {
+          publishPartial(msg.text, '', sourceLang, targetLang);
+          const contextSnapshot = [...active.recentContext];
+          const hotwordsSnapshot = active.sessionHotwords;
+          const qualitySnapshot = active.translationQualityMode;
+
           const execRes = await executeWithKeyPoolFailover({
             candidates,
             run: (auth) =>
@@ -685,6 +854,10 @@ export function attachWebSocketHandler(
                 sourceLang,
                 targetLang,
                 glossaryTerms: active!.glossaryTerms,
+                hotwords: hotwordsSnapshot,
+                recentContext: contextSnapshot,
+                qualityMode: qualitySnapshot,
+                onPartial: (partialDst) => publishPartial(msg.text, partialDst, sourceLang, targetLang),
               }),
             onSuccess: (keyId) => db.markApiKeySuccess(keyId),
             onFailover: (keyId, errMsg, kind) => db.markApiKeyFailure(keyId, errMsg, kind),

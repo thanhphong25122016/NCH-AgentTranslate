@@ -9,6 +9,7 @@ import {
   type AIProviderId,
   type ApiFormat,
   type ApiKeyScope,
+  type AppSettings,
   type ContributionStatus,
   type ForeignLanguageCode,
   type LanguageCode,
@@ -96,7 +97,7 @@ export function registerApiRoutes(
   app.get('/api/health', async () => ({
     status: 'ok',
     service: 'NCH-AgentTranslate',
-    version: '1.6.0',
+    version: '1.7.0',
     timestamp: new Date().toISOString(),
     activeRooms: roomManager.listActiveRooms().length,
   }));
@@ -420,6 +421,7 @@ export function registerApiRoutes(
         claude: 'https://api.anthropic.com/v1',
         openai: 'https://api.openai.com/v1',
         grok: 'https://api.x.ai/v1',
+        groq: 'https://api.groq.com/openai/v1',
         custom: '',
       };
       baseUrl = body.provider ? defaults[body.provider] : '';
@@ -623,6 +625,9 @@ export function registerApiRoutes(
       targetLang: LanguageCode;
       provider?: AIProviderId;
       activeCategoryIds?: string[];
+      hotwords?: string;
+      recentContext?: Array<{ sourceText: string; translatedText: string }>;
+      qualityMode?: AppSettings['translationQualityMode'];
     };
     if (!body.text?.trim()) {
       return reply.code(400).send({ error: 'Vui lòng nhập nội dung cần dịch.' });
@@ -663,6 +668,9 @@ export function registerApiRoutes(
       });
     }
 
+    const effectiveHotwords = body.hotwords ?? settings.sessionHotwords;
+    const effectiveQuality = body.qualityMode ?? settings.translationQualityMode;
+
     const execRes = await executeWithKeyPoolFailover({
       candidates,
       run: (auth) =>
@@ -672,6 +680,9 @@ export function registerApiRoutes(
           sourceLang: body.sourceLang,
           targetLang: body.targetLang,
           glossaryTerms: terms,
+          hotwords: effectiveHotwords,
+          recentContext: body.recentContext,
+          qualityMode: effectiveQuality,
         }),
       onSuccess: (keyId) => db.markApiKeySuccess(keyId),
       onFailover: (keyId, errMsg, kind) => db.markApiKeyFailure(keyId, errMsg, kind),

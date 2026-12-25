@@ -34,6 +34,7 @@ import {
   CABIN_FONT_SIZE_MAX,
   CABIN_FONT_SIZE_MIN,
   clampSpeechTimingConfig,
+  clampSttSlowThresholdMs,
   classifyFailoverError,
   DEFAULT_DISPLAY_PREFERENCES,
   FOREIGN_LANGUAGES,
@@ -45,6 +46,9 @@ import {
   resolveEffectiveApiFormat,
   resolveSpeechPresetValues,
   sanitizeCustomDisplayPresets,
+  sanitizeSessionHotwords,
+  STT_SLOW_THRESHOLD_MS_DEFAULT,
+  type AIProviderId,
   type AppSettings,
   type AudioSourceMode,
   type DisplayPreferences,
@@ -54,8 +58,11 @@ import {
   type LanguageCode,
   type MatchedGlossaryTerm,
   type NoiseSensitivity,
+  type RecentContextSegment,
   type SpeechPacePreset,
+  type SttProviderId,
   type TranscriptSegment,
+  type TranslationQualityMode,
   type UserAccount,
   type VadAudioMetrics,
   type WsServerMessage,
@@ -71,6 +78,10 @@ import { LedProjectionOverlay } from './components/LedProjectionOverlay';
 import { PresenterWindowView } from './components/PresenterWindowView';
 import { QrRoomModal } from './components/QrRoomModal';
 import { SettingsView } from './components/SettingsView';
+import {
+  TranslationModePopover,
+  type TranslationModePatch,
+} from './components/TranslationModePopover';
 import { TwoWayView } from './components/TwoWayView';
 import {
   api,
@@ -99,13 +110,12 @@ import {
   type PresenterSyncState,
 } from './lib/presenterSync';
 import {
-  callDirectGeminiAudioTranslate,
-  executeStandaloneWithFailover,
   markStandaloneKeyFailure,
   markStandaloneKeySuccess,
   openBrowserGeminiLiveSocket,
   resolveStandaloneEffectiveProvider,
   resolveStandaloneKeyCandidates,
+  runStandaloneAudioPipeline,
   standaloneStore,
 } from './lib/standaloneRuntime';
 
@@ -197,6 +207,14 @@ const InterpreterWorkspace: React.FC = () => {
   const [silencePauseMs, setSilencePauseMs] = useState(1050);
   const [maxUtteranceMs, setMaxUtteranceMs] = useState(13000);
   const [noiseSensitivity, setNoiseSensitivity] = useState<NoiseSensitivity>('normal');
+  const [sttProvider, setSttProvider] = useState<SttProviderId>('gemini');
+  const [groqSttEnabled, setGroqSttEnabled] = useState<boolean>(false);
+  const [groqSttAutoFallback, setGroqSttAutoFallback] = useState<boolean>(true);
+  const [sttSlowThresholdMs, setSttSlowThresholdMs] = useState<number>(STT_SLOW_THRESHOLD_MS_DEFAULT);
+  const [translationQualityMode, setTranslationQualityMode] =
+    useState<TranslationQualityMode>('fast');
+  const [singlePassGeminiAudio, setSinglePassGeminiAudio] = useState<boolean>(true);
+  const [sessionHotwords, setSessionHotwords] = useState<string>('');
   const [audioMetrics, setAudioMetrics] = useState<VadAudioMetrics | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
   const [micMuted, setMicMuted] = useState(false);
@@ -249,6 +267,14 @@ const InterpreterWorkspace: React.FC = () => {
   const silencePauseMsRef = useRef<number>(silencePauseMs);
   const maxUtteranceMsRef = useRef<number>(maxUtteranceMs);
   const noiseSensitivityRef = useRef<NoiseSensitivity>(noiseSensitivity);
+  const sttProviderRef = useRef<SttProviderId>(sttProvider);
+  const groqSttEnabledRef = useRef<boolean>(groqSttEnabled);
+  const groqSttAutoFallbackRef = useRef<boolean>(groqSttAutoFallback);
+  const sttSlowThresholdMsRef = useRef<number>(sttSlowThresholdMs);
+  const translationQualityModeRef = useRef<TranslationQualityMode>(translationQualityMode);
+  const singlePassGeminiAudioRef = useRef<boolean>(singlePassGeminiAudio);
+  const sessionHotwordsRef = useRef<string>(sessionHotwords);
+  const recentContextRef = useRef<RecentContextSegment[]>([]);
   const displayPrefsRef = useRef<DisplayPreferences>(displayPrefs);
   const lastMetricsPushRef = useRef<number>(0);
   const audioSaveTimerRef = useRef<number | null>(null);
@@ -288,6 +314,13 @@ const InterpreterWorkspace: React.FC = () => {
     silencePauseMsRef.current = silencePauseMs;
     maxUtteranceMsRef.current = maxUtteranceMs;
     noiseSensitivityRef.current = noiseSensitivity;
+    sttProviderRef.current = sttProvider;
+    groqSttEnabledRef.current = groqSttEnabled;
+    groqSttAutoFallbackRef.current = groqSttAutoFallback;
+    sttSlowThresholdMsRef.current = sttSlowThresholdMs;
+    translationQualityModeRef.current = translationQualityMode;
+    singlePassGeminiAudioRef.current = singlePassGeminiAudio;
+    sessionHotwordsRef.current = sessionHotwords;
   }, [
     enableTts,
     ttsRate,
@@ -296,6 +329,13 @@ const InterpreterWorkspace: React.FC = () => {
     silencePauseMs,
     maxUtteranceMs,
     noiseSensitivity,
+    sttProvider,
+    groqSttEnabled,
+    groqSttAutoFallback,
+    sttSlowThresholdMs,
+    translationQualityMode,
+    singlePassGeminiAudio,
+    sessionHotwords,
   ]);
 
   useEffect(() => {
@@ -421,6 +461,13 @@ const InterpreterWorkspace: React.FC = () => {
     setSilencePauseMs(timing.silencePauseMs);
     setMaxUtteranceMs(timing.maxUtteranceMs);
     setNoiseSensitivity(timing.noiseSensitivity);
+    setSttProvider(s.sttProvider ?? 'gemini');
+    setGroqSttEnabled(Boolean(s.groqSttEnabled));
+    setGroqSttAutoFallback(s.groqSttAutoFallback !== false);
+    setSttSlowThresholdMs(clampSttSlowThresholdMs(s.sttSlowThresholdMs));
+    setTranslationQualityMode(s.translationQualityMode ?? 'fast');
+    setSinglePassGeminiAudio(s.singlePassGeminiAudio !== false);
+    setSessionHotwords(sanitizeSessionHotwords(s.sessionHotwords ?? ''));
     vadCollectorRef.current?.updateConfig({
       silencePauseMs: timing.silencePauseMs,
       maxUtteranceMs: timing.maxUtteranceMs,
@@ -681,6 +728,10 @@ const InterpreterWorkspace: React.FC = () => {
     if (settings?.saveHistoryLocally !== false) {
       standaloneStore.addLocalSegment(seg);
     }
+    recentContextRef.current = [
+      ...recentContextRef.current.slice(-1),
+      { sourceText: seg.sourceText, translatedText: seg.translatedText },
+    ];
     setPartialText(null);
     setSegments((prev) => [...prev, seg]);
     if (params.latencyMs) setLastLatencyMs(params.latencyMs);
@@ -702,6 +753,7 @@ const InterpreterWorkspace: React.FC = () => {
   }) => {
     if (isLive) stopSession();
     setNotice(null);
+    recentContextRef.current = [];
 
     // STRICT GUEST GATE: Unauthenticated users cannot start AI translation or use Admin Default API keys
     if (!currentUser) {
@@ -746,19 +798,26 @@ const InterpreterWorkspace: React.FC = () => {
           ? activeCandidates.filter((c) => c.apiKey && !c.baseUrl?.trim())
           : [];
 
-      const nativeGeminiAudioCandidates =
-        activeProvider === 'gemini'
-          ? activeCandidates.filter(
-              (c) =>
-                c.apiKey &&
-                resolveEffectiveApiFormat({
-                  provider: 'gemini',
-                  apiKey: c.apiKey,
-                  baseUrl: c.baseUrl,
-                  apiFormat: c.apiFormat,
-                }) === 'gemini'
-            )
-          : [];
+      const groqSttCandidates = groqSttEnabledRef.current
+        ? await resolveStandaloneKeyCandidates(token, 'groq')
+        : [];
+      const geminiAudioCandidates = (await resolveStandaloneKeyCandidates(token, 'gemini')).filter(
+        (c) =>
+          c.apiKey &&
+          resolveEffectiveApiFormat({
+            provider: 'gemini',
+            apiKey: c.apiKey,
+            baseUrl: c.baseUrl,
+            apiFormat: c.apiFormat,
+          }) === 'gemini'
+      );
+      const openaiSttCandidates = (await resolveStandaloneKeyCandidates(token, 'openai')).filter(
+        (c) => c.apiKey
+      );
+      const hasAudioSttProvider =
+        groqSttCandidates.length > 0 ||
+        geminiAudioCandidates.length > 0 ||
+        openaiSttCandidates.length > 0;
 
       const localSess = standaloneStore.createLocalSession({
         title: `Hội thảo Y khoa ${new Date().toLocaleDateString('vi-VN')} ${new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`,
@@ -868,28 +927,27 @@ const InterpreterWorkspace: React.FC = () => {
         });
       };
 
-      // Only open Google's official Live WebSocket when using an official Gemini key (no custom Base URL)
+      // Open Google's official Live WebSocket only when using official Gemini in live_direct AND not using Groq Whisper primary
       if (
         (settings?.engineMode ?? 'live_direct') === 'live_direct' &&
         activeProvider === 'gemini' &&
-        officialGeminiCandidates.length > 0
+        officialGeminiCandidates.length > 0 &&
+        !(sttProviderRef.current === 'groq' && groqSttEnabledRef.current && groqSttCandidates.length > 0)
       ) {
         void connectBrowserGeminiLive();
       }
 
-      // Use Browser SpeechRecognition when explicitly selected OR when using REST-only / third-party gateway keys (KingOfAPI / Claude / GPT / Grok / Custom)
-      const needsRestSpeechToText = nativeGeminiAudioCandidates.length === 0;
+      // Use Browser SpeechRecognition only when explicitly chosen OR when no audio STT keys (Groq/Gemini/OpenAI) exist
       const useBrowserSpeech =
         audioSourceMode === 'microphone' &&
         isBrowserSpeechSupported() &&
-        (needsRestSpeechToText ||
-          (settings?.engineMode === 'expert_pipeline' && settings.sttProvider === 'browser'));
+        (!hasAudioSttProvider || sttProviderRef.current === 'browser');
 
       if (useBrowserSpeech) {
-        if (needsRestSpeechToText && !resolved.switchedFrom) {
+        if (!hasAudioSttProvider && !resolved.switchedFrom) {
           setNotice({
             level: 'info',
-            text: `Đang phiên dịch qua ${AI_PROVIDER_CATALOG[activeProvider].name} (${activeCandidates[0]?.model || ''}) — hãy nói vào Micro hoặc gửi văn bản bên dưới.`,
+            text: `Đang phiên dịch qua ${AI_PROVIDER_CATALOG[activeProvider].name} bằng Micro trình duyệt — để thu Zoom/Teams/Mixer hoặc tăng độ chuẩn tiếng Việt, hãy thêm Key Groq Whisper hoặc Gemini.`,
           });
         }
         browserSttRef.current = startBrowserSpeechRecognition({
@@ -899,6 +957,7 @@ const InterpreterWorkspace: React.FC = () => {
             if (sessionRunIdRef.current !== runId) return;
             const liveSrc = sourceLangRef.current;
             const liveDst = targetLangRef.current;
+            setPartialText({ sourceText: text, translatedText: '' });
             void standaloneStore
               .translateLocalText({
                 token,
@@ -907,6 +966,14 @@ const InterpreterWorkspace: React.FC = () => {
                 targetLang: liveDst,
                 provider: activeProvider,
                 terms,
+                hotwords: sessionHotwordsRef.current,
+                recentContext: [...recentContextRef.current],
+                qualityMode: translationQualityModeRef.current,
+                onPartial: (partialDst) => {
+                  if (sessionRunIdRef.current === runId) {
+                    setPartialText({ sourceText: text, translatedText: partialDst });
+                  }
+                },
               })
               .then((res) => {
                 if (sessionRunIdRef.current !== runId) return;
@@ -937,18 +1004,35 @@ const InterpreterWorkspace: React.FC = () => {
           },
           onError: (err) => setNotice({ level: 'warning', text: err }),
         });
-      } else if (needsRestSpeechToText) {
+      } else if (!hasAudioSttProvider) {
         setNotice({
           level: 'warning',
-          text: `Cổng ${AI_PROVIDER_CATALOG[activeProvider].name} dùng chế độ REST văn bản — hãy chọn nguồn "Micro" trên Chrome/Edge để nhận diện giọng nói tự động, hoặc nhập/dán câu phát biểu bên dưới.`,
+          text: `Cổng ${AI_PROVIDER_CATALOG[activeProvider].name} chỉ dịch văn bản — hãy thêm Key Groq Whisper / Gemini / OpenAI để thu âm Zoom/Mixer, hoặc chọn Micro trên Chrome/Edge.`,
         });
       }
 
-      // Pause-based VAD utterance collector + ordered 2-step Verbatim STT -> Relevant-Glossary Translation queue
-      if (nativeGeminiAudioCandidates.length > 0 && !useBrowserSpeech) {
+      // Smart Soft-Boundary VAD collector + Unified Hybrid Pipeline (Groq/Gemini/OpenAI STT -> KingOfAPI/Claude/GPT/Gemini with Streaming & Context)
+      if (hasAudioSttProvider && !useBrowserSpeech) {
         let isSpeakingNow = false;
         let inFlightCount = 0;
         let audioQueueChain: Promise<void> = Promise.resolve();
+
+        if (activeProvider !== 'gemini' && !resolved.switchedFrom) {
+          const sttLabel =
+            sttProviderRef.current === 'groq' && groqSttEnabledRef.current && groqSttCandidates.length > 0
+              ? 'Groq Whisper'
+              : sttProviderRef.current === 'openai' && openaiSttCandidates.length > 0
+                ? 'OpenAI STT'
+                : geminiAudioCandidates.length > 0
+                  ? 'Gemini Audio'
+                  : groqSttCandidates.length > 0
+                    ? 'Groq Whisper'
+                    : 'OpenAI STT';
+          setNotice({
+            level: 'info',
+            text: `Đang chạy chế độ Lai 2 tầng: Nghe bằng ${sttLabel} → Dịch bằng ${AI_PROVIDER_CATALOG[activeProvider].name}.`,
+          });
+        }
 
         vadCollectorRef.current = createVadUtteranceCollector({
           silencePauseMs: silencePauseMsRef.current,
@@ -991,39 +1075,43 @@ const InterpreterWorkspace: React.FC = () => {
             audioQueueChain = audioQueueChain.then(async () => {
               if (sessionRunIdRef.current !== runId) return;
               try {
-                const poolCandidates = await resolveStandaloneKeyCandidates(token, 'gemini');
-                const audioCandidates = poolCandidates.filter(
-                  (c) =>
-                    c.apiKey &&
-                    resolveEffectiveApiFormat({
-                      provider: 'gemini',
-                      apiKey: c.apiKey,
-                      baseUrl: c.baseUrl,
-                      apiFormat: c.apiFormat,
-                    }) === 'gemini'
-                );
-                const execRes = await executeStandaloneWithFailover({
-                  candidates: audioCandidates,
-                  run: (creds) =>
-                    callDirectGeminiAudioTranslate({
-                      apiKey: creds.apiKey,
-                      model: creds.model || 'gemini-3.5-flash-lite',
-                      baseUrl: creds.baseUrl,
-                      pcmBase64Chunks: chunks,
-                      sampleRate: 16000,
-                      sourceLang: utteranceSrc,
-                      targetLang: utteranceDst,
-                      terms,
-                    }),
+                const res = await runStandaloneAudioPipeline({
+                  token,
+                  pcmBase64Chunks: chunks,
+                  sampleRate: 16000,
+                  sourceLang: utteranceSrc,
+                  targetLang: utteranceDst,
+                  sttProvider: sttProviderRef.current,
+                  translationProvider: activeProvider,
+                  translationQualityMode: translationQualityModeRef.current,
+                  groqSttEnabled: groqSttEnabledRef.current,
+                  groqSttAutoFallback: groqSttAutoFallbackRef.current,
+                  sttSlowThresholdMs: sttSlowThresholdMsRef.current,
+                  singlePassGeminiAudio: singlePassGeminiAudioRef.current,
+                  hotwords: sessionHotwordsRef.current,
+                  recentContext: [...recentContextRef.current],
+                  terms,
+                  onPartial: (srcText, dstText) => {
+                    if (sessionRunIdRef.current === runId) {
+                      setPartialText({ sourceText: srcText, translatedText: dstText });
+                    }
+                  },
                 });
                 if (sessionRunIdRef.current !== runId) return;
-                if (execRes.failoverCount > 0) {
+                if (res.failoverCount > 0) {
                   setNotice({
                     level: 'info',
                     text: 'API Key trước đó vừa hết hạn mức — hệ thống đã tự động chuyển sang API Key dự phòng!',
                   });
+                } else if (res.usedGroqFallback) {
+                  setNotice({
+                    level: 'info',
+                    text:
+                      res.fallbackReason === 'slow'
+                        ? `STT chính phản hồi chậm (>${(sttSlowThresholdMsRef.current / 1000).toFixed(1)}s) — đã tự chuyển sang Groq Whisper siêu tốc!`
+                        : 'STT chính đang quá tải/lỗi — đã tự chuyển sang Groq Whisper siêu tốc!',
+                  });
                 }
-                const res = execRes.result;
                 if (res.sourceText || res.translatedText) {
                   appendStandaloneSegment({
                     activeSessionId: localSess.id,
@@ -1031,7 +1119,7 @@ const InterpreterWorkspace: React.FC = () => {
                     dst: utteranceDst,
                     sourceText: res.sourceText,
                     translatedText: res.translatedText,
-                    providerUsed: 'gemini',
+                    providerUsed: res.providerUsed,
                     latencyMs: res.latencyMs,
                     terms,
                   });
@@ -1040,7 +1128,7 @@ const InterpreterWorkspace: React.FC = () => {
                 if (sessionRunIdRef.current !== runId) return;
                 setNotice({
                   level: 'error',
-                  text: err instanceof Error ? err.message : 'Lỗi dịch luồng âm thanh Gemini',
+                  text: err instanceof Error ? err.message : 'Lỗi dịch luồng âm thanh AI',
                 });
               } finally {
                 inFlightCount = Math.max(0, inFlightCount - 1);
@@ -1081,7 +1169,7 @@ const InterpreterWorkspace: React.FC = () => {
                   bufferedMs: 0,
                 });
               }
-            } else if (!useBrowserSpeech && nativeGeminiAudioCandidates.length > 0) {
+            } else if (!useBrowserSpeech && hasAudioSttProvider) {
               vadCollectorRef.current?.pushFrame(pcm16Base64, rms, durationMs);
             } else {
               const now = Date.now();
@@ -1132,8 +1220,14 @@ const InterpreterWorkspace: React.FC = () => {
           targetLang: dst,
           engineMode: settings?.engineMode ?? 'live_direct',
           liveProvider: settings?.liveProvider ?? 'gemini',
-          sttProvider: settings?.sttProvider ?? 'gemini',
+          sttProvider: sttProviderRef.current,
+          groqSttEnabled: groqSttEnabledRef.current,
+          groqSttAutoFallback: groqSttAutoFallbackRef.current,
+          sttSlowThresholdMs: sttSlowThresholdMsRef.current,
           translationProvider: settings?.translationProvider ?? 'gemini',
+          translationQualityMode: translationQualityModeRef.current,
+          singlePassGeminiAudio: singlePassGeminiAudioRef.current,
+          sessionHotwords: sessionHotwordsRef.current,
           activeCategoryIds: enabledCategoryIds,
           enableTts: enableTtsRef.current,
           silencePauseMs: silencePauseMsRef.current,
@@ -1149,7 +1243,7 @@ const InterpreterWorkspace: React.FC = () => {
 
       const useBrowserStt =
         settings?.engineMode === 'expert_pipeline' &&
-        settings.sttProvider === 'browser' &&
+        sttProviderRef.current === 'browser' &&
         audioSourceMode === 'microphone' &&
         isBrowserSpeechSupported();
 
@@ -1253,6 +1347,10 @@ const InterpreterWorkspace: React.FC = () => {
         } else if (msg.type === 'transcript.segment') {
           setPartialText(null);
           setSegments((prev) => [...prev, msg.segment]);
+          recentContextRef.current = [
+            ...recentContextRef.current.slice(-1),
+            { sourceText: msg.segment.sourceText, translatedText: msg.segment.translatedText },
+          ];
           if (msg.segment.latencyMs) setLastLatencyMs(msg.segment.latencyMs);
           if (enableTtsRef.current && settings?.engineMode === 'expert_pipeline') {
             playerRef.current?.speakText(
@@ -1330,6 +1428,7 @@ const InterpreterWorkspace: React.FC = () => {
       }
 
       try {
+        setPartialText({ sourceText: clean, translatedText: '' });
         const res = await standaloneStore.translateLocalText({
           token,
           text: clean,
@@ -1337,6 +1436,10 @@ const InterpreterWorkspace: React.FC = () => {
           targetLang: dst,
           provider: activeProvider,
           terms,
+          hotwords: sessionHotwordsRef.current,
+          recentContext: [...recentContextRef.current],
+          qualityMode: translationQualityModeRef.current,
+          onPartial: (partialDst) => setPartialText({ sourceText: clean, translatedText: partialDst }),
         });
         appendStandaloneSegment({
           activeSessionId: sid,
@@ -1522,6 +1625,89 @@ const InterpreterWorkspace: React.FC = () => {
           .then((saved) => setSettings(saved))
           .catch(() => undefined);
       }, 320);
+    }
+  };
+
+  const handleRuntimeConfigChange = (patch: TranslationModePatch) => {
+    const nextStt = patch.sttProvider ?? sttProviderRef.current;
+    const nextGroqEnabled =
+      patch.groqSttEnabled !== undefined ? patch.groqSttEnabled : groqSttEnabledRef.current;
+    const nextGroqFallback =
+      patch.groqSttAutoFallback !== undefined
+        ? patch.groqSttAutoFallback
+        : groqSttAutoFallbackRef.current;
+    const nextSlowMs = clampSttSlowThresholdMs(
+      patch.sttSlowThresholdMs ?? sttSlowThresholdMsRef.current
+    );
+    const nextQuality = patch.translationQualityMode ?? translationQualityModeRef.current;
+    const nextSinglePass =
+      patch.singlePassGeminiAudio !== undefined
+        ? patch.singlePassGeminiAudio
+        : singlePassGeminiAudioRef.current;
+    const nextHotwords =
+      patch.sessionHotwords !== undefined
+        ? sanitizeSessionHotwords(patch.sessionHotwords)
+        : sessionHotwordsRef.current;
+
+    sttProviderRef.current = nextStt;
+    groqSttEnabledRef.current = nextGroqEnabled;
+    groqSttAutoFallbackRef.current = nextGroqFallback;
+    sttSlowThresholdMsRef.current = nextSlowMs;
+    translationQualityModeRef.current = nextQuality;
+    singlePassGeminiAudioRef.current = nextSinglePass;
+    sessionHotwordsRef.current = nextHotwords;
+
+    setSttProvider(nextStt);
+    setGroqSttEnabled(nextGroqEnabled);
+    setGroqSttAutoFallback(nextGroqFallback);
+    setSttSlowThresholdMs(nextSlowMs);
+    setTranslationQualityMode(nextQuality);
+    setSinglePassGeminiAudio(nextSinglePass);
+    setSessionHotwords(nextHotwords);
+
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'session.update_runtime_config',
+          sttProvider: nextStt,
+          groqSttEnabled: nextGroqEnabled,
+          groqSttAutoFallback: nextGroqFallback,
+          sttSlowThresholdMs: nextSlowMs,
+          translationQualityMode: nextQuality,
+          singlePassGeminiAudio: nextSinglePass,
+          sessionHotwords: nextHotwords,
+        })
+      );
+    }
+
+    setSettings((prev) =>
+      prev
+        ? {
+            ...prev,
+            sttProvider: nextStt,
+            groqSttEnabled: nextGroqEnabled,
+            groqSttAutoFallback: nextGroqFallback,
+            sttSlowThresholdMs: nextSlowMs,
+            translationQualityMode: nextQuality,
+            singlePassGeminiAudio: nextSinglePass,
+            sessionHotwords: nextHotwords,
+          }
+        : prev
+    );
+
+    if (currentUser) {
+      void api
+        .updateSettings({
+          sttProvider: nextStt,
+          groqSttEnabled: nextGroqEnabled,
+          groqSttAutoFallback: nextGroqFallback,
+          sttSlowThresholdMs: nextSlowMs,
+          translationQualityMode: nextQuality,
+          singlePassGeminiAudio: nextSinglePass,
+          sessionHotwords: nextHotwords,
+        })
+        .then((saved) => setSettings(saved))
+        .catch(() => undefined);
     }
   };
 
@@ -2032,6 +2218,65 @@ const InterpreterWorkspace: React.FC = () => {
                     playerRef.current?.speakText(sample, targetLang, ttsRate, ttsVoice);
                   }}
                 />
+
+                {(() => {
+                  const preferredProvider: AIProviderId =
+                    settings?.engineMode === 'expert_pipeline'
+                      ? settings.translationProvider
+                      : settings?.liveProvider ?? 'gemini';
+                  let activeProvider: AIProviderId = preferredProvider;
+                  if (settings) {
+                    const preferredStatus = settings.providers[preferredProvider];
+                    const hasPreferred =
+                      (preferredStatus?.effectiveSource &&
+                        preferredStatus.effectiveSource !== 'none') ||
+                      Boolean(preferredStatus?.hasServerKey);
+                    if (!hasPreferred) {
+                      const fallbackOrder: AIProviderId[] = [
+                        'custom',
+                        'claude',
+                        'openai',
+                        'gemini',
+                        'grok',
+                        'groq',
+                      ];
+                      const found = fallbackOrder.find((pid) => {
+                        const st = settings.providers[pid];
+                        return (
+                          (st?.effectiveSource && st.effectiveSource !== 'none') ||
+                          Boolean(st?.hasServerKey)
+                        );
+                      });
+                      if (found) activeProvider = found;
+                    }
+                  }
+                  const activeProviderConfig = settings?.providers[activeProvider];
+                  const hasGroqKey = Boolean(
+                    (settings?.providers.groq?.effectiveSource &&
+                      settings.providers.groq.effectiveSource !== 'none') ||
+                      settings?.providers.groq?.hasServerKey
+                  );
+                  return (
+                    <TranslationModePopover
+                      translationProvider={activeProvider}
+                      configuredModel={
+                        activeProviderConfig?.model ||
+                        AI_PROVIDER_CATALOG[activeProvider].defaultTextModel
+                      }
+                      configuredBaseUrl={activeProviderConfig?.baseUrl}
+                      translationQualityMode={translationQualityMode}
+                      sttProvider={sttProvider}
+                      groqSttEnabled={groqSttEnabled}
+                      groqSttAutoFallback={groqSttAutoFallback}
+                      sttSlowThresholdMs={sttSlowThresholdMs}
+                      singlePassGeminiAudio={singlePassGeminiAudio}
+                      sessionHotwords={sessionHotwords}
+                      hasGroqKey={hasGroqKey}
+                      isLive={isLive}
+                      onChange={handleRuntimeConfigChange}
+                    />
+                  );
+                })()}
 
                 <DisplayCustomizePopover
                   prefs={displayPrefs}

@@ -10,7 +10,13 @@ export const MAX_GLOSSARY_COLS = 30;
 export const MAX_GLOSSARY_CELL_LENGTH = 500;
 export const MAX_GLOSSARY_ABBR_LENGTH = 64;
 
-export const OFFICIAL_AI_PROVIDERS: readonly AIProviderId[] = ['gemini', 'openai', 'claude', 'grok'];
+export const OFFICIAL_AI_PROVIDERS: readonly AIProviderId[] = [
+  'gemini',
+  'openai',
+  'claude',
+  'grok',
+  'groq',
+];
 
 const WEAK_PASSWORDS = new Set([
   '12345678',
@@ -35,7 +41,8 @@ export function isOfficialAiProvider(provider: AIProviderId): boolean {
     provider === 'gemini' ||
     provider === 'openai' ||
     provider === 'claude' ||
-    provider === 'grok'
+    provider === 'grok' ||
+    provider === 'groq'
   );
 }
 

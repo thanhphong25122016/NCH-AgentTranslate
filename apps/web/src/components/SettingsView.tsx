@@ -9,12 +9,15 @@ import {
   SILENCE_PAUSE_MS_MAX,
   SILENCE_PAUSE_MS_MIN,
   SPEECH_PACE_PRESETS,
+  STT_SLOW_THRESHOLD_MS_DEFAULT,
+  TRANSLATION_QUALITY_MODES,
   type AIProviderId,
   type AppSettings,
   type EngineMode,
   type NoiseSensitivity,
   type SpeechPacePreset,
   type SttProviderId,
+  type TranslationQualityMode,
   type UserAccount,
 } from '@nch/shared';
 import { api, getStoredServerUrl, setStoredServerUrl } from '../lib/api';
@@ -28,7 +31,7 @@ interface SettingsViewProps {
   onUpdated: (next: AppSettings) => void;
 }
 
-const ADMIN_PROVIDER_ORDER: AIProviderId[] = ['gemini', 'openai', 'claude', 'grok', 'custom'];
+const ADMIN_PROVIDER_ORDER: AIProviderId[] = ['gemini', 'openai', 'groq', 'claude', 'grok', 'custom'];
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
@@ -45,9 +48,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [engineMode, setEngineMode] = useState<EngineMode>(settings.engineMode);
   const [liveProvider, setLiveProvider] = useState<'gemini' | 'openai'>(settings.liveProvider);
   const [sttProvider, setSttProvider] = useState<SttProviderId>(settings.sttProvider);
+  const [groqSttEnabled, setGroqSttEnabled] = useState<boolean>(settings.groqSttEnabled ?? false);
+  const [groqSttAutoFallback, setGroqSttAutoFallback] = useState<boolean>(
+    settings.groqSttAutoFallback ?? true
+  );
+  const [sttSlowThresholdMs, setSttSlowThresholdMs] = useState<number>(
+    settings.sttSlowThresholdMs ?? STT_SLOW_THRESHOLD_MS_DEFAULT
+  );
   const [translationProvider, setTranslationProvider] = useState<AIProviderId>(
     settings.translationProvider
   );
+  const [translationQualityMode, setTranslationQualityMode] = useState<TranslationQualityMode>(
+    settings.translationQualityMode ?? 'fast'
+  );
+  const [singlePassGeminiAudio, setSinglePassGeminiAudio] = useState<boolean>(
+    settings.singlePassGeminiAudio ?? true
+  );
+  const [sessionHotwords, setSessionHotwords] = useState<string>(settings.sessionHotwords ?? '');
   const [summaryProvider, setSummaryProvider] = useState<AIProviderId>(settings.summaryProvider);
   const [speechPacePreset, setSpeechPacePreset] = useState<SpeechPacePreset>(
     settings.speechPacePreset ?? 'balanced'
@@ -84,7 +101,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setEngineMode(settings.engineMode);
     setLiveProvider(settings.liveProvider);
     setSttProvider(settings.sttProvider);
+    setGroqSttEnabled(settings.groqSttEnabled ?? false);
+    setGroqSttAutoFallback(settings.groqSttAutoFallback ?? true);
+    setSttSlowThresholdMs(settings.sttSlowThresholdMs ?? STT_SLOW_THRESHOLD_MS_DEFAULT);
     setTranslationProvider(settings.translationProvider);
+    setTranslationQualityMode(settings.translationQualityMode ?? 'fast');
+    setSinglePassGeminiAudio(settings.singlePassGeminiAudio ?? true);
+    setSessionHotwords(settings.sessionHotwords ?? '');
     setSummaryProvider(settings.summaryProvider);
     setSpeechPacePreset(settings.speechPacePreset ?? 'balanced');
     setSilencePauseMs(settings.silencePauseMs ?? 1050);
@@ -131,7 +154,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         engineMode,
         liveProvider,
         sttProvider,
+        groqSttEnabled,
+        groqSttAutoFallback,
+        sttSlowThresholdMs,
         translationProvider,
+        translationQualityMode,
+        singlePassGeminiAudio,
+        sessionHotwords,
         summaryProvider,
         speechPacePreset,
         silencePauseMs,
@@ -146,7 +175,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
 
       onUpdated(updated);
-      setStatusMsg('Đã lưu cấu hình Động cơ AI, Nhịp nghe & Giao diện thành công.');
+      setStatusMsg('Đã lưu cấu hình Động cơ AI, Groq Whisper, Nhịp nghe & Giao diện thành công.');
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Lỗi lưu cấu hình');
     } finally {
@@ -161,9 +190,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <h2 className="page-title">Cấu hình Động cơ AI & Máy chủ Trung tâm</h2>
             <p className="page-desc">
-              Chọn chế độ phiên dịch, nhịp nghe / lọc ồn hội trường, địa chỉ máy chủ bệnh viện và
-              quản lý kho 2 tầng API Key (1. API Quản trị mặc định & 2. API User bổ sung có tự động
-              chuyển khi hết hạn mức).
+              Chọn chế độ phiên dịch, bộ nghe Groq Whisper (có tự chuyển dự phòng khi chậm/quá tải),
+              chế độ chất lượng dịch (Haiku 5.5 / Sonnet 5.5 / GPT 6.3 Astra), từ khóa hội thảo và
+              quản lý kho 2 tầng API Key.
             </p>
           </div>
           <button
@@ -195,14 +224,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             >
               <option value="live_direct">
                 {isAdmin
-                  ? 'Live Siêu tốc (Gemini 4 Live Translate / OpenAI Realtime — tự động nhận cổng bên thứ 3 nếu có)'
-                  : 'Live Siêu tốc (Gemini 4 Live Translate / OpenAI Realtime)'}
+                  ? 'Live Siêu tốc (Gemini 4 Live / Dịch gộp 1 lượt — tự ghép Hybrid khi có KingOfAPI/Groq)'
+                  : 'Live Siêu tốc (Gemini 4 Live / Dịch gộp 1 lượt / OpenAI Realtime)'}
               </option>
               <option value="expert_pipeline">
                 {isAdmin
-                  ? 'Chuyên gia Y khoa (Dịch bằng Claude / Gemini 4 Neon / GPT / Cổng API bên thứ 3)'
-                  : 'Chuyên gia Y khoa (Dịch bằng Google Gemini / OpenAI / Anthropic Claude / xAI Grok)'}
+                  ? 'Chuyên gia Y khoa · Lai 2 tầng (Groq/Gemini/OpenAI Nghe + KingOfAPI Claude/GPT Astra Dịch)'
+                  : 'Chuyên gia Y khoa · Lai 2 tầng (Groq/Gemini/OpenAI Nghe + Claude/GPT/Gemini Dịch)'}
               </option>
+            </select>
+          </div>
+
+          <div className="field">
+            <label>Chế độ chất lượng dịch mặc định (đổi nhanh ngay trên màn hình Cabin)</label>
+            <select
+              id="select-quality-mode"
+              value={translationQualityMode}
+              disabled={!currentUser}
+              onChange={(e) => setTranslationQualityMode(e.target.value as TranslationQualityMode)}
+            >
+              {(
+                ['fast', 'academic', 'executive', 'custom_model'] as TranslationQualityMode[]
+              ).map((m) => (
+                <option key={m} value={m}>
+                  {TRANSLATION_QUALITY_MODES[m].labelVi}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -214,25 +261,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 disabled={!currentUser}
                 onChange={(e) => setLiveProvider(e.target.value as 'gemini' | 'openai')}
               >
-                <option value="gemini">Google Gemini (gemini-4-live-translate / Gemini 4 Neon)</option>
+                <option value="gemini">Google Gemini (gemini-4-live-translate / Dịch gộp 1 lượt)</option>
                 <option value="openai">OpenAI Realtime (gpt-realtime-2.1-mini)</option>
               </select>
             </div>
           ) : (
             <>
               <div className="field">
-                <label>Bộ nghe giọng nói (Speech-to-Text)</label>
+                <label>Bộ nghe giọng nói chính (Speech-to-Text)</label>
                 <select
                   value={sttProvider}
                   disabled={!currentUser}
-                  onChange={(e) => setSttProvider(e.target.value as SttProviderId)}
+                  onChange={(e) => {
+                    const next = e.target.value as SttProviderId;
+                    setSttProvider(next);
+                    if (next === 'groq' && !groqSttEnabled) setGroqSttEnabled(true);
+                  }}
                 >
+                  <option value="groq">
+                    Groq Whisper Large v3 Turbo (~0.4s/câu — Nghe siêu tốc, tiếng Việt &amp; Anh chuẩn)
+                  </option>
                   <option value="gemini">Google Gemini Audio (Nhận tiếng Việt chuẩn, dùng Key Gemini)</option>
                   <option value="openai">OpenAI Transcribe (gpt-4o-mini-transcribe)</option>
                   <option value="browser">
                     {isAdmin
-                      ? 'Nhận diện trình duyệt (Miễn phí, ghép tốt với KingOfAPI / Claude / Gemini Neon)'
-                      : 'Nhận diện trình duyệt (Miễn phí, ghép tốt với Claude / Gemini / GPT / Grok)'}
+                      ? 'Nhận diện trình duyệt (Miễn phí, ghép nhanh với KingOfAPI / Claude / GPT)'
+                      : 'Nhận diện trình duyệt (Miễn phí, ghép nhanh với Claude / Gemini / GPT / Grok)'}
                   </option>
                 </select>
               </div>
@@ -272,6 +326,90 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </option>
               ))}
             </select>
+          </div>
+        </div>
+
+        {/* v1.7.0 Groq Whisper Auto-Fallback, Single-Pass & Session Hotwords */}
+        <div
+          className="form-grid"
+          style={{ paddingTop: 12, paddingBottom: 12, borderTop: '1px solid var(--border-subtle)' }}
+        >
+          <div className="field" style={{ justifyContent: 'center', gap: 6 }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={groqSttEnabled}
+                disabled={!currentUser}
+                onChange={(e) => setGroqSttEnabled(e.target.checked)}
+              />
+              <span>
+                Bật sử dụng <strong>Groq Whisper</strong> (<code>whisper-large-v3-turbo</code>)
+              </span>
+            </label>
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 8,
+                cursor: groqSttEnabled ? 'pointer' : 'not-allowed',
+                opacity: groqSttEnabled ? 1 : 0.55,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={groqSttAutoFallback}
+                disabled={!currentUser || !groqSttEnabled}
+                onChange={(e) => setGroqSttAutoFallback(e.target.checked)}
+              />
+              <span>
+                Tự động chuyển sang Groq Whisper khi Gemini/OpenAI quá tải hoặc phản hồi chậm
+              </span>
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={singlePassGeminiAudio}
+                disabled={!currentUser}
+                onChange={(e) => setSinglePassGeminiAudio(e.target.checked)}
+              />
+              <span>Gộp 1 lượt Gemini Audio → Song ngữ (cắt ~40–50% độ trễ khi dùng Gemini)</span>
+            </label>
+          </div>
+
+          <div className="field">
+            <label>Ngưỡng coi là STT phản hồi chậm ({(sttSlowThresholdMs / 1000).toFixed(1)} giây)</label>
+            <input
+              type="range"
+              min={1500}
+              max={10000}
+              step={500}
+              value={sttSlowThresholdMs}
+              disabled={!currentUser || !groqSttEnabled || !groqSttAutoFallback}
+              onChange={(e) => setSttSlowThresholdMs(Number(e.target.value))}
+            />
+            <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+              Nếu Gemini/OpenAI không trả lời sau mốc này, Groq Whisper lập tức chạy song song để
+              lấy kết quả nhanh nhất.
+            </span>
+          </div>
+
+          <div className="field" style={{ gridColumn: '1 / -1' }}>
+            <label>Tên riêng &amp; Ngữ cảnh buổi hội thảo mặc định (Hotwords)</label>
+            <textarea
+              rows={2}
+              value={sessionHotwords}
+              disabled={!currentUser}
+              onChange={(e) => setSessionHotwords(e.target.value)}
+              placeholder="VD: VPBank, Bệnh viện Nhi Trung ương (Vietnam National Children's Hospital), GS.TS Trần Minh Điển, KPMG Consulting, Bệnh án điện tử..."
+              style={{
+                width: '100%',
+                padding: '8px 10px',
+                borderRadius: 8,
+                border: '1px solid var(--border-subtle)',
+                fontFamily: 'inherit',
+                fontSize: 13,
+              }}
+            />
           </div>
         </div>
 

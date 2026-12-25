@@ -1,5 +1,9 @@
 import type { DisplayPreferences, DisplayPreset } from './displayPresets.js';
-import type { NoiseSensitivity, SpeechPacePreset } from './presets.js';
+import type {
+  NoiseSensitivity,
+  SpeechPacePreset,
+  TranslationQualityMode,
+} from './presets.js';
 
 export type LanguageCode = 'en' | 'fr' | 'zh' | 'ja' | 'vi';
 
@@ -59,11 +63,11 @@ export const LANGUAGES: Record<LanguageCode, LanguageMeta> = {
 
 export const FOREIGN_LANGUAGES: ForeignLanguageCode[] = ['en', 'fr', 'zh', 'ja'];
 
-export type AIProviderId = 'gemini' | 'openai' | 'claude' | 'grok' | 'custom';
+export type AIProviderId = 'gemini' | 'openai' | 'claude' | 'grok' | 'groq' | 'custom';
 
 export type EngineMode = 'live_direct' | 'expert_pipeline';
 
-export type SttProviderId = 'gemini' | 'openai' | 'browser';
+export type SttProviderId = 'gemini' | 'openai' | 'groq' | 'browser';
 
 export type AudioSourceMode = 'microphone' | 'system_audio';
 
@@ -89,7 +93,7 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
     id: 'gemini',
     name: 'Google Gemini',
     descriptionVi:
-      'Mặc định — Hỗ trợ Gemini 3.5 Flash-Lite (miễn phí), Gemini 4 Neon/Hydrogen/Carbon và Gemini 4 Live Translate. Có thể dán Key gốc hoặc Key qua cổng thứ 3 (nhập thêm Base URL).',
+      'Mặc định — Hỗ trợ Gemini 3.5 Flash-Lite (miễn phí, hỗ trợ nghe gộp 1 lượt siêu nhanh), Gemini 4 Neon/Carbon và Gemini 4 Live Translate.',
     supportsDirectAudio: true,
     supportsStt: true,
     supportsTextTranslation: true,
@@ -111,7 +115,7 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
     id: 'openai',
     name: 'OpenAI GPT',
     descriptionVi:
-      'Hỗ trợ nghe giọng nói thời gian thực (gpt-live-transcribe / gpt-realtime-2.1) và dịch thuật y khoa chính xác bằng GPT. Hỗ trợ nhập Base URL trung gian nếu dùng key bên thứ 3.',
+      'Hỗ trợ nghe giọng nói chính xác (gpt-4o-mini-transcribe / gpt-realtime-2.1) và dịch thuật y khoa bằng GPT-4.1.',
     supportsDirectAudio: true,
     supportsStt: true,
     supportsTextTranslation: true,
@@ -122,19 +126,33 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
     keyGuideUrl: 'https://platform.openai.com/api-keys',
     keyPrefixHint: 'sk-...',
   },
+  groq: {
+    id: 'groq',
+    name: 'Groq Whisper (STT Siêu tốc)',
+    descriptionVi:
+      'Bộ nghe giọng nói Whisper Large v3 Turbo siêu tốc (~0.4 giây/câu), nghe tiếng Việt & Anh chuẩn — dùng làm bộ nghe chính hoặc tự động dự phòng khi Gemini/OpenAI quá tải/chậm.',
+    supportsDirectAudio: false,
+    supportsStt: true,
+    supportsTextTranslation: true,
+    defaultSttModel: 'whisper-large-v3-turbo',
+    defaultTextModel: 'llama-3.3-70b-versatile',
+    availableTextModels: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
+    keyGuideUrl: 'https://console.groq.com/keys',
+    keyPrefixHint: 'gsk_...',
+  },
   claude: {
     id: 'claude',
     name: 'Anthropic Claude',
     descriptionVi:
-      'Văn phong dịch Y học tiếng Việt tự nhiên, học thuật nhất (Claude 4.6 / 5.5). Hỗ trợ cả API gốc Anthropic và API mua qua cổng bên thứ 3 (nhập Base URL).',
+      'Văn phong dịch Y học Anh–Việt tự nhiên, học thuật nhất (Claude Haiku 5.5 nhanh / Sonnet 5.5 chuẩn). Hỗ trợ API gốc Anthropic.',
     supportsDirectAudio: false,
     supportsStt: false,
     supportsTextTranslation: true,
-    defaultTextModel: 'claude-sonnet-4-6',
+    defaultTextModel: 'claude-haiku-5-5',
     availableTextModels: [
-      'claude-sonnet-4-6',
-      'claude-sonnet-5-5',
       'claude-haiku-5-5',
+      'claude-sonnet-5-5',
+      'claude-sonnet-4-6',
       'claude-opus-5-5',
       'claude-opus-4-6',
     ],
@@ -158,23 +176,25 @@ export const AI_PROVIDER_CATALOG: Record<AIProviderId, ProviderModelCatalog> = {
     id: 'custom',
     name: 'Cổng API bên thứ 3 (KingOfAPI · OpenRouter · Nội bộ)',
     descriptionVi:
-      'Dùng cho API Key mua từ nhà cung cấp bên thứ 3 (KingOfAPI, OpenRouter, One-API, New-API...) hỗ trợ Gemini 4 Neon, Claude, GPT hoặc máy chủ nội bộ Ollama/vLLM.',
+      'Tối ưu cho KingOfAPI (ưu tiên Claude Haiku 5.5 siêu nhanh, đổi 1 chạm sang Claude Sonnet 5.5 / GPT 6.3 Astra), OpenRouter hoặc Ollama/vLLM nội bộ.',
     supportsDirectAudio: false,
     supportsStt: false,
     supportsTextTranslation: true,
-    defaultTextModel: 'gemini-4-neon',
+    defaultTextModel: 'claude-haiku-5-5',
     availableTextModels: [
-      'gemini-4-neon',
-      'gemini-4-hydrogen',
-      'gemini-3.5-flash-lite',
-      'claude-sonnet-4-6',
-      'claude-sonnet-5-5',
       'claude-haiku-5-5',
-      'claude-opus-5-5',
+      'claude-sonnet-5-5',
+      'gpt-6.3-astra',
+      'gpt-6-luna',
+      'gpt-6.2-astra',
+      'gpt-6-astra',
+      'deepseek-v4.1-flash-1214',
+      'glm-5.3-flash',
+      'claude-sonnet-4-6',
       'gpt-4.1-mini',
       'qwen2.5:14b',
     ],
-    keyGuideUrl: 'https://kingofapi.store/docs/api/guides/quickstart',
+    keyGuideUrl: 'https://kingofapi.store/models',
     keyPrefixHint: 'sk-... (kèm Base URL)',
   },
 };
@@ -251,7 +271,7 @@ export function resolveEffectiveApiFormat(params: {
 
   // Third-party relay with custom Base URL:
   // Keys starting with "sk-" (standard One-API/OpenRouter/KingOfAPI keys) usually use OpenAI /v1/chat/completions
-  // for Gemini models, while Claude gateways often serve /v1/messages or /v1/chat/completions.
+  // for Gemini/GPT/DeepSeek/GLM/Claude models, while Anthropic-only keys use /v1/messages.
   if (params.provider === 'gemini') {
     if (key.startsWith('AIza')) return 'gemini';
     return 'openai';
@@ -279,7 +299,9 @@ export function buildOpenAIChatUrl(baseUrl?: string, provider: AIProviderId = 'c
       ? 'https://api.openai.com/v1'
       : provider === 'grok'
         ? 'https://api.x.ai/v1'
-        : 'http://localhost:11434/v1';
+        : provider === 'groq'
+          ? 'https://api.groq.com/openai/v1'
+          : 'http://localhost:11434/v1';
   const clean = normalizeGatewayBaseUrl(baseUrl) || defaultBase;
   if (/\/chat\/completions$/i.test(clean)) return clean;
   if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/chat/completions`;
@@ -556,7 +578,13 @@ export interface AppSettings {
   engineMode: EngineMode;
   liveProvider: 'gemini' | 'openai';
   sttProvider: SttProviderId;
+  groqSttEnabled: boolean;
+  groqSttAutoFallback: boolean;
+  sttSlowThresholdMs: number;
   translationProvider: AIProviderId;
+  translationQualityMode: TranslationQualityMode;
+  singlePassGeminiAudio: boolean;
+  sessionHotwords: string;
   summaryProvider: AIProviderId;
   enableTts: boolean;
   ttsVoice: string;
@@ -597,7 +625,13 @@ export type WsClientMessage =
       engineMode: EngineMode;
       liveProvider?: 'gemini' | 'openai';
       sttProvider?: SttProviderId;
+      groqSttEnabled?: boolean;
+      groqSttAutoFallback?: boolean;
+      sttSlowThresholdMs?: number;
       translationProvider?: AIProviderId;
+      translationQualityMode?: TranslationQualityMode;
+      singlePassGeminiAudio?: boolean;
+      sessionHotwords?: string;
       activeCategoryIds: string[];
       enableTts: boolean;
       silencePauseMs?: number;
@@ -617,6 +651,17 @@ export type WsClientMessage =
       silencePauseMs?: number;
       maxUtteranceMs?: number;
       noiseSensitivity?: NoiseSensitivity;
+    }
+  | {
+      type: 'session.update_runtime_config';
+      sttProvider?: SttProviderId;
+      groqSttEnabled?: boolean;
+      groqSttAutoFallback?: boolean;
+      sttSlowThresholdMs?: number;
+      translationProvider?: AIProviderId;
+      translationQualityMode?: TranslationQualityMode;
+      singlePassGeminiAudio?: boolean;
+      sessionHotwords?: string;
     }
   | {
       type: 'audio.chunk';

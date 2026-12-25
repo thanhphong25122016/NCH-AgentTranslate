@@ -65,7 +65,7 @@ export function createVadUtteranceCollector(params: {
   let preRoll: Array<{ b64: string; ms: number }> = [];
   let preRollMs = 0;
 
-  let activeChunks: string[] = [];
+  let activeChunks: Array<{ b64: string; ms: number }> = [];
   let utteranceMs = 0;
   let speechMs = 0;
   let trailingSilenceMs = 0;
@@ -82,8 +82,15 @@ export function createVadUtteranceCollector(params: {
     return { spec, onsetThreshold, holdThreshold };
   };
 
-  const emitAndReset = (forced = false): boolean => {
-    const chunks = activeChunks;
+  /**
+   * Emits the buffered utterance and resets state.
+   * When `hardCapSplit` is true (speaker kept talking continuously up to maxUtteranceMs with zero breath pause),
+   * retains the last ~260ms of audio in `preRoll` so the next utterance starts smoothly without clipping
+   * boundary syllables (e.g. a speaker's proper name).
+   */
+  const emitAndReset = (forced = false, hardCapSplit = false): boolean => {
+    const entries = activeChunks;
+    const chunks = entries.map((e) => e.b64);
     const finalPeak = peakRms;
     const finalSpeechMs = speechMs;
     const spec = getNoiseSensitivityThresholds(noiseSensitivity);
@@ -96,6 +103,19 @@ export function createVadUtteranceCollector(params: {
     if (inSpeech) {
       inSpeech = false;
       params.onSpeechStateChange?.(false);
+    }
+
+    if (hardCapSplit && entries.length > 0) {
+      const overlapTargetMs = 260;
+      const tail: Array<{ b64: string; ms: number }> = [];
+      let tailMs = 0;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        tail.unshift(entries[i]);
+        tailMs += entries[i].ms;
+        if (tailMs >= overlapTargetMs) break;
+      }
+      preRoll = tail;
+      preRollMs = tailMs;
     }
 
     const requiredSpeechMs = forced ? Math.min(180, minSpeechMs) : minSpeechMs;
@@ -117,12 +137,12 @@ export function createVadUtteranceCollector(params: {
           inSpeech = true;
           params.onSpeechStateChange?.(true);
           // Prepend pre-roll so the very beginning of the first word is preserved cleanly
-          activeChunks = preRoll.map((p) => p.b64);
+          activeChunks = [...preRoll];
           utteranceMs = preRollMs;
           preRoll = [];
           preRollMs = 0;
 
-          activeChunks.push(pcm16Base64);
+          activeChunks.push({ b64: pcm16Base64, ms: frameDurationMs });
           utteranceMs += frameDurationMs;
           speechMs = frameDurationMs;
           trailingSilenceMs = 0;
@@ -148,7 +168,7 @@ export function createVadUtteranceCollector(params: {
       }
 
       // Currently inside a spoken utterance
-      activeChunks.push(pcm16Base64);
+      activeChunks.push({ b64: pcm16Base64, ms: frameDurationMs });
       utteranceMs += frameDurationMs;
       if (rms > peakRms) peakRms = rms;
 
@@ -167,8 +187,17 @@ export function createVadUtteranceCollector(params: {
         bufferedMs: utteranceMs,
       });
 
-      if (trailingSilenceMs >= silencePauseMs || utteranceMs >= maxUtteranceMs) {
-        emitAndReset(false);
+      // Soft-Boundary Window: once past 65% of maxUtteranceMs, look for a natural breath/clause micro-pause
+      // (240–450ms) so long Vietnamese speeches split cleanly between clauses instead of hard-chopping mid-word.
+      const softWindowStartMs = Math.round(maxUtteranceMs * 0.65);
+      const softPauseMs = Math.min(silencePauseMs, Math.max(240, Math.round(silencePauseMs * 0.3)));
+
+      if (trailingSilenceMs >= silencePauseMs) {
+        emitAndReset(false, false);
+      } else if (utteranceMs >= softWindowStartMs && trailingSilenceMs >= softPauseMs) {
+        emitAndReset(false, false);
+      } else if (utteranceMs >= maxUtteranceMs) {
+        emitAndReset(false, true);
       }
     },
 
@@ -201,7 +230,7 @@ export function createVadUtteranceCollector(params: {
     },
 
     flushNow(): boolean {
-      return emitAndReset(true);
+      return emitAndReset(true, false);
     },
 
     reset() {

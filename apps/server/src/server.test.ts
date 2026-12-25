@@ -21,6 +21,7 @@ import {
   maskSecret,
   verifyPassword,
 } from './crypto.js';
+import { runWithHedgedGroqFallback } from './ai/textProviders.js';
 
 const TEST_ADMIN_USER = 'admin.nch';
 const TEST_ADMIN_PASS = 'HospitalOwner#2026';
@@ -306,7 +307,7 @@ test('RBAC: Admin setup, Editor role grant, protected Glossary edits, Excel uplo
     const healthRes = await app.inject({ method: 'GET', url: '/api/health' });
     assert.equal(healthRes.statusCode, 200);
     assert.equal(healthRes.json().status, 'ok');
-    assert.equal(healthRes.json().version, '1.6.0');
+    assert.equal(healthRes.json().version, '1.7.0');
 
     // Verify pediatric categories and 150+ terms seeded automatically
     const catRes = await app.inject({ method: 'GET', url: '/api/glossary/categories' });
@@ -1239,4 +1240,268 @@ test('v1.6.0 Server Settings & Live WebSocket: VAD/noise/TTS/DisplayPreferences 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.7.0 runWithHedgedGroqFallback: fast primary, error failover, and slow-threshold parallel hedge with abort', async () => {
+  // 1. Fast primary wins cleanly without calling Groq at all
+  let groqCalled = false;
+  const fast = await runWithHedgedGroqFallback({
+    slowThresholdMs: 250,
+    primaryRun: async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      return 'gemini-fast-ok';
+    },
+    groqRun: async () => {
+      groqCalled = true;
+      return 'groq-unused';
+    },
+  });
+  assert.equal(fast.result, 'gemini-fast-ok');
+  assert.equal(fast.usedGroqFallback, false);
+  assert.equal(fast.fallbackReason, undefined);
+  assert.equal(groqCalled, false);
+
+  // 2. Failing primary (429 / overload) immediately falls back to Groq Whisper
+  const onError = await runWithHedgedGroqFallback({
+    slowThresholdMs: 500,
+    primaryRun: async () => {
+      throw new Error('Gemini API lỗi (429): RESOURCE_EXHAUSTED');
+    },
+    groqRun: async () => 'groq-rescued-error',
+  });
+  assert.equal(onError.result, 'groq-rescued-error');
+  assert.equal(onError.usedGroqFallback, true);
+  assert.equal(onError.fallbackReason, 'error');
+
+  // 3. Slow primary exceeding threshold launches Groq in parallel; Groq wins and aborts slow primary!
+  //    Note: clampSttSlowThresholdMs enforces a 1500ms minimum threshold, so a 3500ms slow primary
+  //    gets hedged at 1500ms and aborted cleanly as soon as Groq finishes (~1525ms).
+  let primaryAborted = false;
+  const startedAt = Date.now();
+  const onSlow = await runWithHedgedGroqFallback({
+    slowThresholdMs: 1500,
+    primaryRun: async (signal) =>
+      new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => resolve('gemini-too-late'), 3500);
+        signal.addEventListener(
+          'abort',
+          () => {
+            primaryAborted = true;
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          },
+          { once: true }
+        );
+      }),
+    groqRun: async () => {
+      await new Promise((r) => setTimeout(r, 25));
+      return 'groq-hedged-winner';
+    },
+  });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(onSlow.result, 'groq-hedged-winner');
+  assert.equal(onSlow.usedGroqFallback, true);
+  assert.equal(onSlow.fallbackReason, 'slow');
+  assert.equal(primaryAborted, true, 'Slow primary signal must be aborted once Groq wins');
+  assert.ok(elapsed >= 1450 && elapsed < 2500, `Expected hedged race around 1525ms, took ${elapsed}ms`);
+});
+
+test('v1.7.0 Settings persistence, Groq official RBAC policy, and live WS session.update_runtime_config hot-switching', async () => {
+  const { WebSocket } = await import('ws');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nch-v170-'));
+  const { app } = await createAppServer({
+    dataDir: tmpDir,
+    dbPath: path.join(tmpDir, 'test.db'),
+    masterKey: crypto.randomBytes(32),
+    webDistDir: path.join(tmpDir, 'nonexistent'),
+  });
+
+  try {
+    const { token: adminToken, headers: adminHeaders } = await bootstrapAdmin(app);
+
+    // 1. Verify v1.7.0 defaults on GET /api/settings (Groq toggle starts OFF unless enabled or GROQ_API_KEY env is set)
+    const initRes = await app.inject({
+      method: 'GET',
+      url: '/api/settings',
+      headers: adminHeaders,
+    });
+    assert.equal(initRes.statusCode, 200);
+    const initSettings = initRes.json();
+    assert.equal(initSettings.groqSttEnabled, false);
+    assert.equal(initSettings.groqSttAutoFallback, true);
+    assert.equal(initSettings.sttSlowThresholdMs, 3500);
+    assert.equal(initSettings.translationQualityMode, 'fast');
+    assert.equal(initSettings.singlePassGeminiAudio, true);
+    assert.equal(initSettings.providers.custom.model, 'claude-haiku-5-5');
+    assert.equal(initSettings.providers.groq.sttModel, 'whisper-large-v3-turbo');
+
+    // 2. Persist & clamp v1.7.0 settings via PUT /api/settings
+    const putRes = await app.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      headers: adminHeaders,
+      payload: {
+        sttProvider: 'groq',
+        groqSttEnabled: true,
+        groqSttAutoFallback: true,
+        sttSlowThresholdMs: 99999, // clamped -> 10000
+        translationProvider: 'custom',
+        translationQualityMode: 'executive',
+        singlePassGeminiAudio: false,
+        sessionHotwords: '  Bệnh viện Nhi Trung ương,   GS. Phong \n ECMO  ',
+      },
+    });
+    assert.equal(putRes.statusCode, 200);
+    const saved = putRes.json();
+    assert.equal(saved.sttProvider, 'groq');
+    assert.equal(saved.groqSttEnabled, true);
+    assert.equal(saved.sttSlowThresholdMs, 10000);
+    assert.equal(saved.translationQualityMode, 'executive');
+    assert.equal(saved.singlePassGeminiAudio, false);
+    assert.equal(saved.sessionHotwords, 'Bệnh viện Nhi Trung ương, GS. Phong\nECMO');
+
+    // 3. RBAC Security Check: non-admin can add official Groq key (no custom baseUrl),
+    //    but MUST receive HTTP 403 when trying custom provider or custom baseUrl on groq!
+    const createdViewer = await app.inject({
+      method: 'POST',
+      url: '/api/admin/users',
+      headers: adminHeaders,
+      payload: {
+        username: 'dr.test170',
+        displayName: 'BS Kiểm thử v1.7',
+        department: 'Khoa Nhi',
+        role: 'viewer',
+        password: 'DoctorPass170',
+      },
+    });
+    assert.equal(createdViewer.statusCode, 200);
+
+    const viewerLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username: 'dr.test170', password: 'DoctorPass170' },
+    });
+    assert.equal(viewerLogin.statusCode, 200);
+    const viewerHeaders = { authorization: `Bearer ${viewerLogin.json().token}` };
+
+    const officialGroqKeyRes = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: viewerHeaders,
+      payload: {
+        scope: 'user',
+        provider: 'groq',
+        label: 'Groq cá nhân chính hãng',
+        apiKey: 'gsk_official_user_test_key_123456',
+      },
+    });
+    assert.equal(officialGroqKeyRes.statusCode, 200);
+
+    const forbiddenCustomKeyRes = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: viewerHeaders,
+      payload: {
+        scope: 'user',
+        provider: 'custom',
+        label: 'KingOfAPI trái phép',
+        apiKey: 'sk-king-forbidden',
+        baseUrl: 'https://api.kingofapi.store/v1',
+      },
+    });
+    assert.equal(forbiddenCustomKeyRes.statusCode, 403);
+
+    const forbiddenGroqProxyRes = await app.inject({
+      method: 'POST',
+      url: '/api/api-keys',
+      headers: viewerHeaders,
+      payload: {
+        scope: 'user',
+        provider: 'groq',
+        label: 'Groq proxy trái phép',
+        apiKey: 'gsk_proxy_forbidden',
+        baseUrl: 'https://evil-relay.example.com/v1',
+      },
+    });
+    assert.equal(forbiddenGroqProxyRes.statusCode, 403);
+
+    // 4. Live WebSocket hot-switch: session.update_runtime_config switches fast -> academic -> executive & updates hotwords
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const addr = app.server.address() as { port: number };
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws`);
+
+    const received: Array<{ type: string; message?: string }> = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WS v1.7.0 runtime test timeout')), 5000);
+      ws.on('open', () => {
+        ws.send(
+          JSON.stringify({
+            type: 'session.start',
+            authToken: adminToken,
+            mode: 'cabin',
+            sourceLang: 'vi',
+            targetLang: 'en',
+            engineMode: 'expert_pipeline',
+            sttProvider: 'gemini',
+            groqSttEnabled: true,
+            groqSttAutoFallback: true,
+            sttSlowThresholdMs: 3500,
+            translationProvider: 'custom',
+            translationQualityMode: 'fast',
+            sessionHotwords: 'Bệnh viện Nhi Trung ương',
+            activeCategoryIds: [],
+            enableTts: false,
+          })
+        );
+      });
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString()) as { type: string; message?: string };
+        received.push(msg);
+        if (msg.type === 'session.ready') {
+          ws.send(
+            JSON.stringify({
+              type: 'session.update_runtime_config',
+              sttProvider: 'groq',
+              groqSttEnabled: true,
+              translationQualityMode: 'academic',
+              sessionHotwords: 'Bệnh viện Nhi Trung ương, GS. Phong, Hội thảo Y khoa',
+            })
+          );
+          ws.send(
+            JSON.stringify({
+              type: 'session.update_runtime_config',
+              translationQualityMode: 'executive',
+            })
+          );
+        }
+        if (msg.type === 'status' && msg.message?.includes('GPT 6.3 Astra')) {
+          clearTimeout(timer);
+          ws.send(JSON.stringify({ type: 'session.stop' }));
+          resolve();
+        }
+      });
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    ws.close();
+    assert.ok(
+      received.some(
+        (m) =>
+          m.type === 'status' &&
+          m.message?.includes('STT: GROQ') &&
+          m.message?.includes('Sonnet 5.5') &&
+          m.message?.includes('từ khóa')
+      )
+    );
+    assert.ok(
+      received.some((m) => m.type === 'status' && m.message?.includes('GPT 6.3 Astra'))
+    );
+  } finally {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 

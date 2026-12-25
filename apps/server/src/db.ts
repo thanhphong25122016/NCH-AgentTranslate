@@ -3,14 +3,18 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   AI_PROVIDER_CATALOG,
   clampSpeechTimingConfig,
+  clampSttSlowThresholdMs,
   DEFAULT_DISPLAY_PREFERENCES,
   hasThirdPartyGatewayConfig,
+  isValidTranslationQualityMode,
   normalizeClaudeModel,
   normalizeDisplayPreferences,
   normalizeGeminiModel,
   sanitizeCustomDisplayPresets,
+  sanitizeSessionHotwords,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
+  STT_SLOW_THRESHOLD_MS_DEFAULT,
   validatePasswordPolicy,
   type AIProviderId,
   type ApiFormat,
@@ -36,6 +40,7 @@ import {
   type SessionMode,
   type SpeechPacePreset,
   type TranscriptSegment,
+  type TranslationQualityMode,
   type UserAccount,
   type UserRole,
 } from '@nch/shared';
@@ -97,7 +102,13 @@ interface StoredSettingsDoc {
   engineMode: AppSettings['engineMode'];
   liveProvider: AppSettings['liveProvider'];
   sttProvider: AppSettings['sttProvider'];
+  groqSttEnabled: boolean;
+  groqSttAutoFallback: boolean;
+  sttSlowThresholdMs: number;
   translationProvider: AppSettings['translationProvider'];
+  translationQualityMode: TranslationQualityMode;
+  singlePassGeminiAudio: boolean;
+  sessionHotwords: string;
   summaryProvider: AppSettings['summaryProvider'];
   enableTts: boolean;
   ttsVoice: string;
@@ -136,7 +147,7 @@ function defaultSettingsDoc(): StoredSettingsDoc {
       model: meta.defaultTextModel,
       liveModel: meta.defaultLiveModel,
       sttModel: meta.defaultSttModel,
-      baseUrl: id === 'custom' ? 'http://localhost:11434/v1' : undefined,
+      baseUrl: id === 'custom' ? 'https://api.kingofapi.store' : undefined,
     };
   }
 
@@ -144,7 +155,13 @@ function defaultSettingsDoc(): StoredSettingsDoc {
     engineMode: 'live_direct',
     liveProvider: 'gemini',
     sttProvider: 'gemini',
+    groqSttEnabled: false,
+    groqSttAutoFallback: true,
+    sttSlowThresholdMs: STT_SLOW_THRESHOLD_MS_DEFAULT,
     translationProvider: 'gemini',
+    translationQualityMode: 'fast',
+    singlePassGeminiAudio: true,
+    sessionHotwords: '',
     summaryProvider: 'gemini',
     enableTts: false,
     ttsVoice: 'default',
@@ -429,10 +446,14 @@ export class TranslateDatabase {
         openai: process.env.OPENAI_API_KEY,
         claude: process.env.ANTHROPIC_API_KEY,
         grok: process.env.XAI_API_KEY,
+        groq: process.env.GROQ_API_KEY,
       };
       for (const [provider, rawKey] of Object.entries(envKeys) as [AIProviderId, string | undefined][]) {
         if (rawKey?.trim()) {
           doc.providers[provider].encryptedKey = encryptSecret(rawKey.trim(), this.masterKey);
+          if (provider === 'groq') {
+            doc.groqSttEnabled = true;
+          }
         }
       }
       this.saveSettingsDoc(doc);
@@ -813,6 +834,25 @@ export class TranslateDatabase {
       return {
         ...defaults,
         ...parsed,
+        groqSttEnabled:
+          typeof parsed.groqSttEnabled === 'boolean'
+            ? parsed.groqSttEnabled
+            : defaults.groqSttEnabled,
+        groqSttAutoFallback:
+          typeof parsed.groqSttAutoFallback === 'boolean'
+            ? parsed.groqSttAutoFallback
+            : defaults.groqSttAutoFallback,
+        sttSlowThresholdMs: clampSttSlowThresholdMs(
+          parsed.sttSlowThresholdMs ?? defaults.sttSlowThresholdMs
+        ),
+        translationQualityMode: isValidTranslationQualityMode(parsed.translationQualityMode)
+          ? parsed.translationQualityMode
+          : defaults.translationQualityMode,
+        singlePassGeminiAudio:
+          typeof parsed.singlePassGeminiAudio === 'boolean'
+            ? parsed.singlePassGeminiAudio
+            : defaults.singlePassGeminiAudio,
+        sessionHotwords: sanitizeSessionHotwords(parsed.sessionHotwords ?? defaults.sessionHotwords),
         speechPacePreset: timing.speechPacePreset,
         silencePauseMs: timing.silencePauseMs,
         maxUtteranceMs: timing.maxUtteranceMs,
@@ -1415,7 +1455,13 @@ export class TranslateDatabase {
       engineMode: doc.engineMode,
       liveProvider: doc.liveProvider,
       sttProvider: doc.sttProvider,
+      groqSttEnabled: doc.groqSttEnabled,
+      groqSttAutoFallback: doc.groqSttAutoFallback,
+      sttSlowThresholdMs: doc.sttSlowThresholdMs,
       translationProvider: doc.translationProvider,
+      translationQualityMode: doc.translationQualityMode,
+      singlePassGeminiAudio: doc.singlePassGeminiAudio,
+      sessionHotwords: doc.sessionHotwords,
       summaryProvider: doc.summaryProvider,
       enableTts: doc.enableTts,
       ttsVoice: doc.ttsVoice,
@@ -1439,7 +1485,13 @@ export class TranslateDatabase {
       engineMode?: AppSettings['engineMode'];
       liveProvider?: AppSettings['liveProvider'];
       sttProvider?: AppSettings['sttProvider'];
+      groqSttEnabled?: boolean;
+      groqSttAutoFallback?: boolean;
+      sttSlowThresholdMs?: number;
       translationProvider?: AppSettings['translationProvider'];
+      translationQualityMode?: TranslationQualityMode;
+      singlePassGeminiAudio?: boolean;
+      sessionHotwords?: string;
       summaryProvider?: AppSettings['summaryProvider'];
       enableTts?: boolean;
       ttsVoice?: string;
@@ -1473,7 +1525,23 @@ export class TranslateDatabase {
     if (patch.engineMode) doc.engineMode = patch.engineMode;
     if (patch.liveProvider) doc.liveProvider = patch.liveProvider;
     if (patch.sttProvider) doc.sttProvider = patch.sttProvider;
+    if (typeof patch.groqSttEnabled === 'boolean') doc.groqSttEnabled = patch.groqSttEnabled;
+    if (typeof patch.groqSttAutoFallback === 'boolean') {
+      doc.groqSttAutoFallback = patch.groqSttAutoFallback;
+    }
+    if (typeof patch.sttSlowThresholdMs === 'number') {
+      doc.sttSlowThresholdMs = clampSttSlowThresholdMs(patch.sttSlowThresholdMs);
+    }
     if (patch.translationProvider) doc.translationProvider = patch.translationProvider;
+    if (isValidTranslationQualityMode(patch.translationQualityMode)) {
+      doc.translationQualityMode = patch.translationQualityMode;
+    }
+    if (typeof patch.singlePassGeminiAudio === 'boolean') {
+      doc.singlePassGeminiAudio = patch.singlePassGeminiAudio;
+    }
+    if (typeof patch.sessionHotwords === 'string') {
+      doc.sessionHotwords = sanitizeSessionHotwords(patch.sessionHotwords);
+    }
     if (patch.summaryProvider) doc.summaryProvider = patch.summaryProvider;
     if (typeof patch.enableTts === 'boolean') doc.enableTts = patch.enableTts;
     if (typeof patch.ttsVoice === 'string') doc.ttsVoice = patch.ttsVoice.trim() || 'default';

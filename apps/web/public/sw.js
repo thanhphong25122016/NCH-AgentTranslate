@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nch-translate-shell-v1.6.0';
+const CACHE_NAME = 'nch-translate-shell-v1.7.0';
 const SHELL_URLS = ['/', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {

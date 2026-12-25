@@ -5,15 +5,19 @@ import {
   buildMedicalSystemInstruction,
   buildModelsDiscoveryUrl,
   buildOpenAIChatUrl,
+  buildSinglePassAudioBilingualPrompt,
   buildVerbatimTranscriptionPrompt,
+  buildWhisperPrompt,
   cellValueToString,
   clampSpeechTimingConfig,
+  clampSttSlowThresholdMs,
   classifyFailoverError,
   DEFAULT_DISPLAY_PREFERENCES,
   GLOSSARY_EXCEL_HEADERS,
   GLOSSARY_TEMPLATE_ROWS,
   hasThirdPartyGatewayConfig,
   isGemini4TextModel,
+  isValidTranslationQualityMode,
   LANGUAGES,
   matchGlossaryTerms,
   MAX_GLOSSARY_COLS,
@@ -24,11 +28,15 @@ import {
   normalizeGeminiModel,
   parseCsvMatrix,
   parseGlossaryMatrix,
+  parseSinglePassBilingualResponse,
   resolveEffectiveApiFormat,
+  resolveModelForQualityMode,
   sanitizeCustomDisplayPresets,
+  sanitizeSessionHotwords,
   sanitizeVerbatimTranscript,
   SEED_GLOSSARY_CATEGORIES,
   SEED_GLOSSARY_TERMS,
+  STT_SLOW_THRESHOLD_MS_DEFAULT,
   validateGlossaryFileEnvelope,
   validatePasswordPolicy,
   type AIProviderId,
@@ -53,10 +61,13 @@ import {
   type NoiseSensitivity,
   type ProviderConfigStatus,
   type ProviderPoolCount,
+  type RecentContextSegment,
   type ResolvedApiFormat,
   type SessionMode,
   type SpeechPacePreset,
+  type SttProviderId,
   type TranscriptSegment,
+  type TranslationQualityMode,
   type UserAccount,
   type UserRole,
 } from '@nch/shared';
@@ -107,7 +118,13 @@ interface StandaloneSettingsDoc {
   engineMode: AppSettings['engineMode'];
   liveProvider: AppSettings['liveProvider'];
   sttProvider: AppSettings['sttProvider'];
+  groqSttEnabled: boolean;
+  groqSttAutoFallback: boolean;
+  sttSlowThresholdMs: number;
   translationProvider: AppSettings['translationProvider'];
+  translationQualityMode: TranslationQualityMode;
+  singlePassGeminiAudio: boolean;
+  sessionHotwords: string;
   summaryProvider: AppSettings['summaryProvider'];
   enableTts: boolean;
   ttsVoice: string;
@@ -191,14 +208,20 @@ function createDefaultSettings(): StandaloneSettingsDoc {
       model: meta.defaultTextModel,
       liveModel: meta.defaultLiveModel,
       sttModel: meta.defaultSttModel,
-      baseUrl: id === 'custom' ? 'http://localhost:11434/v1' : undefined,
+      baseUrl: id === 'custom' ? 'https://api.kingofapi.store' : undefined,
     };
   }
   return {
     engineMode: 'live_direct',
     liveProvider: 'gemini',
     sttProvider: 'gemini',
+    groqSttEnabled: false,
+    groqSttAutoFallback: true,
+    sttSlowThresholdMs: STT_SLOW_THRESHOLD_MS_DEFAULT,
     translationProvider: 'gemini',
+    translationQualityMode: 'fast',
+    singlePassGeminiAudio: true,
+    sessionHotwords: '',
     summaryProvider: 'gemini',
     enableTts: false,
     ttsVoice: 'default',
@@ -421,6 +444,25 @@ function getSettingsDoc(): StandaloneSettingsDoc {
   const nextDoc: StandaloneSettingsDoc = {
     ...defaults,
     ...stored,
+    groqSttEnabled:
+      typeof stored.groqSttEnabled === 'boolean'
+        ? stored.groqSttEnabled
+        : defaults.groqSttEnabled,
+    groqSttAutoFallback:
+      typeof stored.groqSttAutoFallback === 'boolean'
+        ? stored.groqSttAutoFallback
+        : defaults.groqSttAutoFallback,
+    sttSlowThresholdMs: clampSttSlowThresholdMs(
+      stored.sttSlowThresholdMs ?? defaults.sttSlowThresholdMs
+    ),
+    translationQualityMode: isValidTranslationQualityMode(stored.translationQualityMode)
+      ? stored.translationQualityMode
+      : defaults.translationQualityMode,
+    singlePassGeminiAudio:
+      typeof stored.singlePassGeminiAudio === 'boolean'
+        ? stored.singlePassGeminiAudio
+        : defaults.singlePassGeminiAudio,
+    sessionHotwords: sanitizeSessionHotwords(stored.sessionHotwords ?? defaults.sessionHotwords),
     speechPacePreset: timing.speechPacePreset,
     silencePauseMs: timing.silencePauseMs,
     maxUtteranceMs: timing.maxUtteranceMs,
@@ -444,6 +486,7 @@ function getSettingsDoc(): StandaloneSettingsDoc {
 
 function encodePcm16Base64ToWavBase64(pcmBase64Chunks: string[], sampleRate = 16000): {
   wavBase64: string;
+  wavBytes: Uint8Array;
   rms: number;
 } {
   const byteArrays = pcmBase64Chunks.map((b64) => {
@@ -497,7 +540,7 @@ function encodePcm16Base64ToWavBase64(pcmBase64Chunks: string[], sampleRate = 16
   for (let i = 0; i < wav.length; i += chunkSize) {
     binary += String.fromCharCode(...wav.subarray(i, i + chunkSize));
   }
-  return { wavBase64: btoa(binary), rms };
+  return { wavBase64: btoa(binary), wavBytes: wav, rms };
 }
 
 export interface DirectProviderCreds {
@@ -505,6 +548,7 @@ export interface DirectProviderCreds {
   apiKey: string;
   model: string;
   liveModel?: string;
+  sttModel?: string;
   baseUrl?: string;
   apiFormat?: ApiFormat;
   keyId?: string;
@@ -562,6 +606,7 @@ export async function resolveStandaloneKeyCandidates(
       apiKey,
       model,
       liveModel: pDoc.liveModel,
+      sttModel: pDoc.sttModel,
       baseUrl: effectiveBaseUrl,
       apiFormat:
         k.scope === 'admin'
@@ -616,7 +661,7 @@ export async function resolveStandaloneEffectiveProvider(
   if (overview.effectiveSourceByProvider[preferred] !== 'none') {
     return { provider: preferred };
   }
-  const fallbackOrder: AIProviderId[] = ['custom', 'gemini', 'claude', 'openai', 'grok'];
+  const fallbackOrder: AIProviderId[] = ['custom', 'gemini', 'claude', 'openai', 'grok', 'groq'];
   const found = fallbackOrder.find((p) => overview.effectiveSourceByProvider[p] !== 'none');
   if (found && found !== preferred) {
     return { provider: found, switchedFrom: preferred };
@@ -669,13 +714,67 @@ function wrapDirectFetchError(err: unknown, url: string, customBaseUrl?: string)
     customBaseUrl?.trim()
   ) {
     return new Error(
-      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.6.0 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
+      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.7.0 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
     );
   }
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {
     return new Error(`Lỗi kết nối tới ${url}: ${raw}`);
   }
   return err instanceof Error ? err : new Error(raw);
+}
+
+export interface DirectGenerateOptions {
+  onPartial?: (partialText: string) => void;
+  signal?: AbortSignal;
+  qualityMode?: TranslationQualityMode;
+}
+
+async function readBrowserSseStream(
+  res: Response,
+  onData: (dataStr: string) => void
+): Promise<void> {
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        onData(payload);
+      }
+    }
+    if (buffer.trim().startsWith('data:')) {
+      const payload = buffer.trim().slice(5).trim();
+      if (payload && payload !== '[DONE]') onData(payload);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function canUseBrowserStreamingFetch(baseUrl?: string): boolean {
+  // On native Desktop/Mobile shells hitting custom third-party gateways, keep smartFetch (zero CORS).
+  if (isNativeNoCorsShell() && baseUrl?.trim()) {
+    const low = baseUrl.toLowerCase();
+    if (
+      !low.includes('generativelanguage.googleapis.com') &&
+      !low.includes('api.openai.com') &&
+      !low.includes('api.groq.com') &&
+      !low.includes('api.anthropic.com')
+    ) {
+      return false;
+    }
+  }
+  return typeof fetch === 'function';
 }
 
 function buildDirectGeminiGenerationConfig(
@@ -697,20 +796,62 @@ function buildDirectGeminiGenerationConfig(
 async function callDirectGeminiFormat(
   creds: DirectProviderCreds,
   systemInstruction: string,
-  userPrompt: string
+  userPrompt: string,
+  options?: DirectGenerateOptions
 ): Promise<string> {
   const model = creds.baseUrl?.trim() ? creds.model : normalizeGeminiModel(creds.model);
   const endpoint = buildGeminiGenerateEndpoint(model, creds.apiKey, creds.baseUrl);
+  const bodyStr = JSON.stringify({
+    systemInstruction: { parts: [{ text: systemInstruction }] },
+    contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+    generationConfig: buildDirectGeminiGenerationConfig(model),
+  });
+
+  if (options?.onPartial && canUseBrowserStreamingFetch(creds.baseUrl)) {
+    try {
+      const sseUrl =
+        endpoint.url.replace(':generateContent', ':streamGenerateContent') +
+        (endpoint.url.includes('?') ? '&alt=sse' : '?alt=sse');
+      const res = await fetch(sseUrl, {
+        method: 'POST',
+        headers: endpoint.headers,
+        signal: options.signal,
+        body: bodyStr,
+      });
+      if (res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('text/event-stream')) {
+        let acc = '';
+        await readBrowserSseStream(res, (chunk) => {
+          try {
+            const parsed = JSON.parse(chunk) as {
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            };
+            const delta =
+              parsed.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+            if (delta) {
+              acc += delta;
+              options.onPartial?.(acc);
+            }
+          } catch {
+            // ignore partial SSE chunks
+          }
+        });
+        if (acc.trim()) return acc.trim();
+      } else if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`Gemini API lỗi (${res.status}): ${txt.slice(0, 240)}`);
+      }
+    } catch (streamErr) {
+      if (options.signal?.aborted) throw streamErr;
+      // Gracefully fall back to standard smartFetch if SSE streaming isn't supported
+    }
+  }
+
   let res: SmartFetchResponse;
   try {
     res = await smartFetch(endpoint.url, {
       method: 'POST',
       headers: endpoint.headers,
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-        generationConfig: buildDirectGeminiGenerationConfig(model),
-      }),
+      body: bodyStr,
     });
   } catch (err) {
     throw wrapDirectFetchError(err, endpoint.url, creds.baseUrl);
@@ -728,7 +869,8 @@ async function callDirectGeminiFormat(
 async function callDirectAnthropicFormat(
   creds: DirectProviderCreds,
   systemInstruction: string,
-  userPrompt: string
+  userPrompt: string,
+  options?: DirectGenerateOptions
 ): Promise<string> {
   const url = buildAnthropicMessagesUrl(creds.baseUrl);
   const isOfficialAnthropic =
@@ -753,6 +895,49 @@ async function callDirectAnthropicFormat(
       headers['x-api-key'] = creds.apiKey;
     }
   }
+
+  if (options?.onPartial && canUseBrowserStreamingFetch(creds.baseUrl)) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        signal: options.signal,
+        body: JSON.stringify({
+          model,
+          max_tokens: 2048,
+          temperature: 0.15,
+          stream: true,
+          system: systemInstruction,
+          messages: [{ role: 'user', content: userPrompt }],
+        }),
+      });
+      if (res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('text/event-stream')) {
+        let acc = '';
+        await readBrowserSseStream(res, (chunk) => {
+          try {
+            const parsed = JSON.parse(chunk) as {
+              type?: string;
+              delta?: { type?: string; text?: string };
+            };
+            if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
+              acc += parsed.delta.text;
+              options.onPartial?.(acc);
+            }
+          } catch {
+            // ignore non-delta events
+          }
+        });
+        if (acc.trim()) return acc.trim();
+      } else if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`Claude API lỗi (${res.status}): ${txt.slice(0, 240)}`);
+      }
+    } catch (streamErr) {
+      if (options.signal?.aborted) throw streamErr;
+      // Fall back to standard smartFetch
+    }
+  }
+
   let res: SmartFetchResponse;
   try {
     res = await smartFetch(url, {
@@ -786,25 +971,65 @@ async function callDirectAnthropicFormat(
 async function callDirectOpenAIFormat(
   creds: DirectProviderCreds,
   systemInstruction: string,
-  userPrompt: string
+  userPrompt: string,
+  options?: DirectGenerateOptions
 ): Promise<string> {
   const url = buildOpenAIChatUrl(creds.baseUrl, creds.provider);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (creds.apiKey) headers.Authorization = `Bearer ${creds.apiKey}`;
+
+  const basePayload: Record<string, unknown> = {
+    model: creds.model,
+    messages: [
+      { role: 'system', content: systemInstruction },
+      { role: 'user', content: userPrompt },
+    ],
+  };
+  if (!isGemini4TextModel(creds.model) && !/^o[134]/i.test(creds.model)) {
+    basePayload.temperature = 0.15;
+  }
+
+  if (options?.onPartial && canUseBrowserStreamingFetch(creds.baseUrl)) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        signal: options.signal,
+        body: JSON.stringify({ ...basePayload, stream: true }),
+      });
+      if (res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('text/event-stream')) {
+        let acc = '';
+        await readBrowserSseStream(res, (chunk) => {
+          try {
+            const parsed = JSON.parse(chunk) as {
+              choices?: Array<{ delta?: { content?: string } }>;
+            };
+            const delta = parsed.choices?.[0]?.delta?.content ?? '';
+            if (delta) {
+              acc += delta;
+              options.onPartial?.(acc);
+            }
+          } catch {
+            // ignore keepalive chunks
+          }
+        });
+        if (acc.trim()) return acc.trim();
+      } else if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`${creds.provider.toUpperCase()} API lỗi (${res.status}): ${txt.slice(0, 240)}`);
+      }
+    } catch (streamErr) {
+      if (options.signal?.aborted) throw streamErr;
+      // Fall back to standard smartFetch
+    }
+  }
 
   let res: SmartFetchResponse;
   try {
     res = await smartFetch(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model: creds.model,
-        temperature: 0.15,
-        messages: [
-          { role: 'system', content: systemInstruction },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
+      body: JSON.stringify(basePayload),
     });
   } catch (err) {
     throw wrapDirectFetchError(err, url, creds.baseUrl);
@@ -831,45 +1056,60 @@ async function callDirectOpenAIFormat(
 export async function callDirectBrowserAI(
   creds: DirectProviderCreds,
   systemInstruction: string,
-  userPrompt: string
+  userPrompt: string,
+  options?: DirectGenerateOptions
 ): Promise<string> {
   if (!creds.apiKey && creds.provider !== 'custom') {
     throw new Error(`Chưa nhập API Key cho ${AI_PROVIDER_CATALOG[creds.provider].name}.`);
   }
 
+  const effectiveCreds: DirectProviderCreds = options?.qualityMode
+    ? {
+        ...creds,
+        model: resolveModelForQualityMode({
+          provider: creds.provider,
+          configuredModel: creds.model,
+          baseUrl: creds.baseUrl,
+          qualityMode: options.qualityMode,
+        }),
+      }
+    : creds;
+
   const primaryFormat = resolveEffectiveApiFormat({
-    provider: creds.provider,
-    apiKey: creds.apiKey,
-    baseUrl: creds.baseUrl,
-    apiFormat: creds.apiFormat,
+    provider: effectiveCreds.provider,
+    apiKey: effectiveCreds.apiKey,
+    baseUrl: effectiveCreds.baseUrl,
+    apiFormat: effectiveCreds.apiFormat,
   });
 
   const runByFormat = (fmt: ResolvedApiFormat): Promise<string> => {
-    if (fmt === 'gemini') return callDirectGeminiFormat(creds, systemInstruction, userPrompt);
-    if (fmt === 'anthropic') return callDirectAnthropicFormat(creds, systemInstruction, userPrompt);
-    return callDirectOpenAIFormat(creds, systemInstruction, userPrompt);
+    if (fmt === 'gemini') return callDirectGeminiFormat(effectiveCreds, systemInstruction, userPrompt, options);
+    if (fmt === 'anthropic') {
+      return callDirectAnthropicFormat(effectiveCreds, systemInstruction, userPrompt, options);
+    }
+    return callDirectOpenAIFormat(effectiveCreds, systemInstruction, userPrompt, options);
   };
 
   try {
     return await runByFormat(primaryFormat);
   } catch (primaryErr) {
-    const hasCustomBase = Boolean(creds.baseUrl?.trim());
+    const hasCustomBase = Boolean(effectiveCreds.baseUrl?.trim());
     const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
     const isCorsErr = /cors|failed to fetch|networkerror|load failed/i.test(primaryMsg);
 
     // If an Anthropic/Gemini preflight failed on a custom gateway in Web browser, try minimal-header OpenAI format too!
     if (hasCustomBase && isCorsErr && primaryFormat !== 'openai') {
       try {
-        return await callDirectOpenAIFormat(creds, systemInstruction, userPrompt);
+        return await callDirectOpenAIFormat(effectiveCreds, systemInstruction, userPrompt, options);
       } catch {
         // rethrow primary error below
       }
     }
 
     // On custom third-party gateways in 'auto' mode, retry alternate protocol on 404/405 route mismatch
-    const isAuto = !creds.apiFormat || creds.apiFormat === 'auto';
+    const isAuto = !effectiveCreds.apiFormat || effectiveCreds.apiFormat === 'auto';
     if (hasCustomBase && isAuto && isRouteMismatchError(primaryErr)) {
-      const modelLower = (creds.model || '').toLowerCase();
+      const modelLower = (effectiveCreds.model || '').toLowerCase();
       const fallbacks: ResolvedApiFormat[] =
         primaryFormat === 'openai'
           ? modelLower.includes('claude')
@@ -1011,6 +1251,640 @@ export async function discoverStandaloneGatewayModels(params: {
   };
 }
 
+async function callDirectGeminiStt(params: {
+  creds: DirectProviderCreds;
+  wavBase64: string;
+  sourceLang: LanguageCode;
+  hotwords?: string;
+  recentContext?: RecentContextSegment[];
+  signal?: AbortSignal;
+}): Promise<string> {
+  const model = params.creds.baseUrl?.trim()
+    ? params.creds.sttModel || params.creds.model
+    : normalizeGeminiModel(params.creds.sttModel || params.creds.model);
+  const endpoint = buildGeminiGenerateEndpoint(model, params.creds.apiKey, params.creds.baseUrl);
+  const sttPrompt = buildVerbatimTranscriptionPrompt(params.sourceLang, {
+    hotwords: params.hotwords,
+    recentContext: params.recentContext,
+  });
+  const bodyStr = JSON.stringify({
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: sttPrompt },
+          { inlineData: { mimeType: 'audio/wav', data: params.wavBase64 } },
+        ],
+      },
+    ],
+    generationConfig: isGemini4TextModel(model)
+      ? { thinkingConfig: { thinkingLevel: 'low' } }
+      : { temperature: 0.0 },
+  });
+
+  try {
+    if (params.signal && canUseBrowserStreamingFetch(params.creds.baseUrl)) {
+      const res = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: endpoint.headers,
+        signal: params.signal,
+        body: bodyStr,
+      });
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`Gemini Audio STT lỗi (${res.status}): ${txt.slice(0, 220)}`);
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const rawSource =
+        data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+      return sanitizeVerbatimTranscript(rawSource);
+    }
+
+    const sttRes = await smartFetch(endpoint.url, {
+      method: 'POST',
+      headers: endpoint.headers,
+      body: bodyStr,
+    });
+    if (!sttRes.ok) {
+      const txt = await sttRes.text();
+      throw new Error(`Gemini Audio STT lỗi (${sttRes.status}): ${txt.slice(0, 220)}`);
+    }
+    const sttData = (await sttRes.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const rawSource =
+      sttData.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+    return sanitizeVerbatimTranscript(rawSource);
+  } catch (err) {
+    if (params.signal?.aborted) throw err;
+    throw wrapDirectFetchError(err, endpoint.url, params.creds.baseUrl);
+  }
+}
+
+async function callDirectWhisperStt(params: {
+  creds: DirectProviderCreds;
+  wavBytes: Uint8Array;
+  sourceLang: LanguageCode;
+  hotwords?: string;
+  recentContext?: RecentContextSegment[];
+  signal?: AbortSignal;
+}): Promise<string> {
+  const isGroq = params.creds.provider === 'groq';
+  const defaultModel = isGroq ? 'whisper-large-v3-turbo' : 'gpt-4o-mini-transcribe';
+  const sttUrl = buildOpenAIChatUrl(params.creds.baseUrl, params.creds.provider).replace(
+    /\/chat\/completions$/,
+    '/audio/transcriptions'
+  );
+
+  const form = new FormData();
+  const safeCopy = new Uint8Array(params.wavBytes.byteLength);
+  safeCopy.set(params.wavBytes);
+  const blob = new Blob([safeCopy], { type: 'audio/wav' });
+  form.append('file', blob, 'speech.wav');
+  form.append('model', params.creds.sttModel || defaultModel);
+  form.append('language', params.sourceLang);
+  form.append('response_format', 'json');
+  form.append('temperature', '0');
+
+  const whisperPrompt = buildWhisperPrompt({
+    hotwords: params.hotwords,
+    recentContext: params.recentContext,
+  });
+  if (whisperPrompt) {
+    form.append('prompt', whisperPrompt);
+  }
+
+  const headers: Record<string, string> = {};
+  if (params.creds.apiKey) {
+    headers.Authorization = `Bearer ${params.creds.apiKey}`;
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(sttUrl, {
+      method: 'POST',
+      headers,
+      signal: params.signal,
+      body: form,
+    });
+  } catch (err) {
+    if (params.signal?.aborted) throw err;
+    throw wrapDirectFetchError(err, sttUrl, params.creds.baseUrl);
+  }
+
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`${isGroq ? 'Groq Whisper' : 'OpenAI STT'} lỗi (${res.status}): ${txt.slice(0, 220)}`);
+  }
+
+  const data = (await res.json()) as { text?: string };
+  return sanitizeVerbatimTranscript(data.text ?? '');
+}
+
+async function callDirectGeminiSinglePassAudio(params: {
+  creds: DirectProviderCreds;
+  wavBase64: string;
+  sourceLang: LanguageCode;
+  targetLang: LanguageCode;
+  hotwords?: string;
+  recentContext?: RecentContextSegment[];
+  signal?: AbortSignal;
+}): Promise<{ sourceText: string; translatedText: string }> {
+  const model = params.creds.baseUrl?.trim()
+    ? params.creds.sttModel || params.creds.model
+    : normalizeGeminiModel(params.creds.sttModel || params.creds.model);
+  const endpoint = buildGeminiGenerateEndpoint(model, params.creds.apiKey, params.creds.baseUrl);
+  const prompt = buildSinglePassAudioBilingualPrompt({
+    sourceLang: params.sourceLang,
+    targetLang: params.targetLang,
+    hotwords: params.hotwords,
+    recentContext: params.recentContext,
+  });
+
+  const bodyStr = JSON.stringify({
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: prompt },
+          { inlineData: { mimeType: 'audio/wav', data: params.wavBase64 } },
+        ],
+      },
+    ],
+    generationConfig: buildDirectGeminiGenerationConfig(model, {
+      responseMimeType: 'application/json',
+    }),
+  });
+
+  try {
+    let rawText = '';
+    if (params.signal && canUseBrowserStreamingFetch(params.creds.baseUrl)) {
+      const res = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: endpoint.headers,
+        signal: params.signal,
+        body: bodyStr,
+      });
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`Gemini Audio 1-lượt lỗi (${res.status}): ${txt.slice(0, 220)}`);
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+    } else {
+      const res = await smartFetch(endpoint.url, {
+        method: 'POST',
+        headers: endpoint.headers,
+        body: bodyStr,
+      });
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`Gemini Audio 1-lượt lỗi (${res.status}): ${txt.slice(0, 220)}`);
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      rawText = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+    }
+    return parseSinglePassBilingualResponse(rawText);
+  } catch (err) {
+    if (params.signal?.aborted) throw err;
+    throw wrapDirectFetchError(err, endpoint.url, params.creds.baseUrl);
+  }
+}
+
+async function runStandaloneHedgedFallback<T>(params: {
+  primaryRun: (signal: AbortSignal) => Promise<T>;
+  groqRun?: (signal: AbortSignal) => Promise<T>;
+  slowThresholdMs?: number;
+}): Promise<{
+  result: T;
+  usedGroqFallback: boolean;
+  fallbackReason?: 'error' | 'slow';
+}> {
+  const primaryAbort = new AbortController();
+  if (!params.groqRun) {
+    const result = await params.primaryRun(primaryAbort.signal);
+    return { result, usedGroqFallback: false };
+  }
+
+  const groqRun = params.groqRun;
+  const slowMs = clampSttSlowThresholdMs(params.slowThresholdMs);
+  const groqAbort = new AbortController();
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let groqLaunched = false;
+    let primaryErr: unknown = null;
+    let primaryDone = false;
+    let groqDone = false;
+
+    const finishSuccess = (
+      result: T,
+      usedGroqFallback: boolean,
+      fallbackReason?: 'error' | 'slow'
+    ) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(slowTimer);
+      if (usedGroqFallback) {
+        primaryAbort.abort();
+      } else {
+        groqAbort.abort();
+      }
+      resolve({ result, usedGroqFallback, fallbackReason });
+    };
+
+    const launchGroq = (reason: 'error' | 'slow') => {
+      if (settled || groqLaunched) return;
+      groqLaunched = true;
+      groqRun(groqAbort.signal).then(
+        (res) => finishSuccess(res, true, reason),
+        (err) => {
+          groqDone = true;
+          if (settled) return;
+          if (primaryDone) {
+            settled = true;
+            window.clearTimeout(slowTimer);
+            reject(primaryErr ?? err);
+          }
+        }
+      );
+    };
+
+    const slowTimer = window.setTimeout(() => {
+      launchGroq('slow');
+    }, slowMs);
+
+    params.primaryRun(primaryAbort.signal).then(
+      (res) => finishSuccess(res, false),
+      (err) => {
+        primaryDone = true;
+        primaryErr = err;
+        if (settled) return;
+        window.clearTimeout(slowTimer);
+        if (!groqLaunched) {
+          launchGroq('error');
+        } else if (groqDone) {
+          settled = true;
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+export interface StandaloneAudioPipelineResult {
+  sourceText: string;
+  translatedText: string;
+  latencyMs: number;
+  providerUsed: AIProviderId;
+  sttUsed: 'gemini' | 'openai' | 'groq';
+  usedGroqFallback: boolean;
+  fallbackReason?: 'error' | 'slow';
+  singlePassUsed?: boolean;
+  failoverCount: number;
+}
+
+/**
+ * Unified Standalone Audio Pipeline (v1.7.0):
+ * Supports Hybrid mode (Groq Whisper / Gemini Audio / OpenAI Transcribe -> KingOfAPI Haiku/Sonnet/Astra or any LLM),
+ * Single-Pass Gemini Audio (1 round-trip), hedged slow/error auto-fallback to Groq Whisper,
+ * SSE streaming partial updates, rolling 2-sentence context, and session hotwords.
+ */
+export async function runStandaloneAudioPipeline(params: {
+  token: string;
+  pcmBase64Chunks: string[];
+  sampleRate: number;
+  sourceLang: LanguageCode;
+  targetLang: LanguageCode;
+  sttProvider: SttProviderId;
+  translationProvider: AIProviderId;
+  translationQualityMode: TranslationQualityMode;
+  groqSttEnabled: boolean;
+  groqSttAutoFallback: boolean;
+  sttSlowThresholdMs: number;
+  singlePassGeminiAudio: boolean;
+  hotwords?: string;
+  recentContext?: RecentContextSegment[];
+  terms: GlossaryTerm[];
+  onPartial?: (sourceText: string, translatedText: string) => void;
+}): Promise<StandaloneAudioPipelineResult> {
+  const startedAt = Date.now();
+  const { wavBase64, wavBytes, rms } = encodePcm16Base64ToWavBase64(
+    params.pcmBase64Chunks,
+    params.sampleRate
+  );
+  if (rms < 0.011) {
+    return {
+      sourceText: '',
+      translatedText: '',
+      latencyMs: 0,
+      providerUsed: params.translationProvider,
+      sttUsed: 'gemini',
+      usedGroqFallback: false,
+      failoverCount: 0,
+    };
+  }
+
+  const groqCandidates = params.groqSttEnabled
+    ? await resolveStandaloneKeyCandidates(params.token, 'groq')
+    : [];
+  const geminiAudioCandidates = (await resolveStandaloneKeyCandidates(params.token, 'gemini')).filter(
+    (c) =>
+      c.apiKey &&
+      resolveEffectiveApiFormat({
+        provider: 'gemini',
+        apiKey: c.apiKey,
+        baseUrl: c.baseUrl,
+        apiFormat: c.apiFormat,
+      }) === 'gemini'
+  );
+  const openaiSttCandidates = (await resolveStandaloneKeyCandidates(params.token, 'openai')).filter(
+    (c) => c.apiKey
+  );
+
+  // Pick primary STT provider respecting user preference & Groq toggle
+  let primaryStt: 'groq' | 'openai' | 'gemini' = 'gemini';
+  let primarySttCandidates: DirectProviderCreds[] = [];
+
+  if (params.sttProvider === 'groq' && params.groqSttEnabled && groqCandidates.length > 0) {
+    primaryStt = 'groq';
+    primarySttCandidates = groqCandidates;
+  } else if (params.sttProvider === 'openai' && openaiSttCandidates.length > 0) {
+    primaryStt = 'openai';
+    primarySttCandidates = openaiSttCandidates;
+  } else if (geminiAudioCandidates.length > 0) {
+    primaryStt = 'gemini';
+    primarySttCandidates = geminiAudioCandidates;
+  } else if (params.groqSttEnabled && groqCandidates.length > 0) {
+    primaryStt = 'groq';
+    primarySttCandidates = groqCandidates;
+  } else if (openaiSttCandidates.length > 0) {
+    primaryStt = 'openai';
+    primarySttCandidates = openaiSttCandidates;
+  } else {
+    throw new Error(
+      'Chưa có API Key nhận diện giọng nói (Groq Whisper, Google Gemini hoặc OpenAI). Hãy thêm Key trong Cài đặt.'
+    );
+  }
+
+  const transResolved = await resolveStandaloneEffectiveProvider(
+    params.token,
+    params.translationProvider
+  );
+  const transProvider = transResolved.provider;
+  const transCandidates = await resolveStandaloneKeyCandidates(params.token, transProvider);
+  if (transCandidates.length === 0) {
+    throw new Error(
+      `Chưa có API Key cho bộ dịch ${AI_PROVIDER_CATALOG[transProvider].name}. Hãy thêm Key trong Cài đặt.`
+    );
+  }
+
+  const canGroqFallback =
+    params.groqSttEnabled &&
+    params.groqSttAutoFallback &&
+    primaryStt !== 'groq' &&
+    groqCandidates.length > 0;
+
+  let totalFailover = 0;
+
+  // Fast Path: Single-Pass Gemini Audio -> Bilingual JSON (1 round-trip) when Gemini does both STT & Translation
+  const canSinglePass =
+    params.singlePassGeminiAudio &&
+    primaryStt === 'gemini' &&
+    transProvider === 'gemini' &&
+    params.sourceLang !== params.targetLang;
+
+  if (canSinglePass) {
+    const hedged = await runStandaloneHedgedFallback<{
+      sourceText: string;
+      translatedText?: string;
+      fromSinglePass: boolean;
+      failoverCount: number;
+    }>({
+      slowThresholdMs: params.sttSlowThresholdMs,
+      primaryRun: async (signal) => {
+        const exec = await executeStandaloneWithFailover({
+          candidates: primarySttCandidates,
+          run: (creds) =>
+            callDirectGeminiSinglePassAudio({
+              creds,
+              wavBase64,
+              sourceLang: params.sourceLang,
+              targetLang: params.targetLang,
+              hotwords: params.hotwords,
+              recentContext: params.recentContext,
+              signal,
+            }),
+        });
+        return {
+          sourceText: exec.result.sourceText,
+          translatedText: exec.result.translatedText,
+          fromSinglePass: true,
+          failoverCount: exec.failoverCount,
+        };
+      },
+      groqRun: canGroqFallback
+        ? async (signal) => {
+            const exec = await executeStandaloneWithFailover({
+              candidates: groqCandidates,
+              run: (creds) =>
+                callDirectWhisperStt({
+                  creds,
+                  wavBytes,
+                  sourceLang: params.sourceLang,
+                  hotwords: params.hotwords,
+                  recentContext: params.recentContext,
+                  signal,
+                }),
+            });
+            return {
+              sourceText: exec.result,
+              fromSinglePass: false,
+              failoverCount: exec.failoverCount,
+            };
+          }
+        : undefined,
+    });
+
+    totalFailover += hedged.result.failoverCount;
+    if (!hedged.result.sourceText) {
+      return {
+        sourceText: '',
+        translatedText: '',
+        latencyMs: Date.now() - startedAt,
+        providerUsed: transProvider,
+        sttUsed: hedged.usedGroqFallback ? 'groq' : 'gemini',
+        usedGroqFallback: hedged.usedGroqFallback,
+        fallbackReason: hedged.fallbackReason,
+        failoverCount: totalFailover,
+      };
+    }
+
+    if (hedged.result.fromSinglePass && hedged.result.translatedText) {
+      return {
+        sourceText: hedged.result.sourceText,
+        translatedText: hedged.result.translatedText,
+        latencyMs: Date.now() - startedAt,
+        providerUsed: 'gemini',
+        sttUsed: 'gemini',
+        usedGroqFallback: false,
+        singlePassUsed: true,
+        failoverCount: totalFailover,
+      };
+    }
+
+    // Fallback path: Groq transcribed fast -> now translate with streaming!
+    params.onPartial?.(hedged.result.sourceText, '');
+    const sys = buildMedicalSystemInstruction({
+      sourceLang: params.sourceLang,
+      targetLang: params.targetLang,
+      terms: params.terms,
+      sourceText: hedged.result.sourceText,
+      hotwords: params.hotwords,
+      recentContext: params.recentContext,
+    });
+    const tPrompt = `Dịch chính xác nguyên nghĩa câu sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch, tuyệt đối không thêm thông tin ngoài câu gốc):\n\n${hedged.result.sourceText}`;
+    const transExec = await executeStandaloneWithFailover({
+      candidates: transCandidates,
+      run: (creds) =>
+        callDirectBrowserAI(creds, sys, tPrompt, {
+          qualityMode: params.translationQualityMode,
+          onPartial: params.onPartial
+            ? (partialDst) => params.onPartial?.(hedged.result.sourceText, partialDst)
+            : undefined,
+        }),
+    });
+    totalFailover += transExec.failoverCount;
+    return {
+      sourceText: hedged.result.sourceText,
+      translatedText: transExec.result.trim(),
+      latencyMs: Date.now() - startedAt,
+      providerUsed: transProvider,
+      sttUsed: 'groq',
+      usedGroqFallback: hedged.usedGroqFallback,
+      fallbackReason: hedged.fallbackReason,
+      failoverCount: totalFailover,
+    };
+  }
+
+  // Standard / Hybrid 2-step Pipeline (Groq/Gemini/OpenAI STT -> Any Translator with Streaming)
+  const sttOutcome = await runStandaloneHedgedFallback<{ text: string; failoverCount: number }>({
+    slowThresholdMs: params.sttSlowThresholdMs,
+    primaryRun: async (signal) => {
+      const exec = await executeStandaloneWithFailover({
+        candidates: primarySttCandidates,
+        run: (creds) =>
+          primaryStt === 'gemini'
+            ? callDirectGeminiStt({
+                creds,
+                wavBase64,
+                sourceLang: params.sourceLang,
+                hotwords: params.hotwords,
+                recentContext: params.recentContext,
+                signal,
+              })
+            : callDirectWhisperStt({
+                creds,
+                wavBytes,
+                sourceLang: params.sourceLang,
+                hotwords: params.hotwords,
+                recentContext: params.recentContext,
+                signal,
+              }),
+      });
+      return { text: exec.result, failoverCount: exec.failoverCount };
+    },
+    groqRun: canGroqFallback
+      ? async (signal) => {
+          const exec = await executeStandaloneWithFailover({
+            candidates: groqCandidates,
+            run: (creds) =>
+              callDirectWhisperStt({
+                creds,
+                wavBytes,
+                sourceLang: params.sourceLang,
+                hotwords: params.hotwords,
+                recentContext: params.recentContext,
+                signal,
+              }),
+          });
+          return { text: exec.result, failoverCount: exec.failoverCount };
+        }
+      : undefined,
+  });
+
+  totalFailover += sttOutcome.result.failoverCount;
+  const sourceText = sttOutcome.result.text;
+  const sttUsed: 'gemini' | 'openai' | 'groq' = sttOutcome.usedGroqFallback ? 'groq' : primaryStt;
+
+  if (!sourceText) {
+    return {
+      sourceText: '',
+      translatedText: '',
+      latencyMs: Date.now() - startedAt,
+      providerUsed: transProvider,
+      sttUsed,
+      usedGroqFallback: sttOutcome.usedGroqFallback,
+      fallbackReason: sttOutcome.fallbackReason,
+      failoverCount: totalFailover,
+    };
+  }
+
+  if (params.sourceLang === params.targetLang) {
+    return {
+      sourceText,
+      translatedText: sourceText,
+      latencyMs: Date.now() - startedAt,
+      providerUsed: transProvider,
+      sttUsed,
+      usedGroqFallback: sttOutcome.usedGroqFallback,
+      fallbackReason: sttOutcome.fallbackReason,
+      failoverCount: totalFailover,
+    };
+  }
+
+  params.onPartial?.(sourceText, '');
+
+  const sys = buildMedicalSystemInstruction({
+    sourceLang: params.sourceLang,
+    targetLang: params.targetLang,
+    terms: params.terms,
+    sourceText,
+    hotwords: params.hotwords,
+    recentContext: params.recentContext,
+  });
+  const translatePrompt = `Dịch chính xác nguyên nghĩa câu sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch, tuyệt đối không thêm thông tin ngoài câu gốc):\n\n${sourceText}`;
+
+  const transExec = await executeStandaloneWithFailover({
+    candidates: transCandidates,
+    run: (creds) =>
+      callDirectBrowserAI(creds, sys, translatePrompt, {
+        qualityMode: params.translationQualityMode,
+        onPartial: params.onPartial
+          ? (partialDst) => params.onPartial?.(sourceText, partialDst)
+          : undefined,
+      }),
+  });
+  totalFailover += transExec.failoverCount;
+
+  return {
+    sourceText,
+    translatedText: transExec.result.trim(),
+    latencyMs: Date.now() - startedAt,
+    providerUsed: transProvider,
+    sttUsed,
+    usedGroqFallback: sttOutcome.usedGroqFallback,
+    fallbackReason: sttOutcome.fallbackReason,
+    failoverCount: totalFailover,
+  };
+}
+
 export async function callDirectGeminiAudioTranslate(params: {
   apiKey: string;
   model: string;
@@ -1020,6 +1894,8 @@ export async function callDirectGeminiAudioTranslate(params: {
   sourceLang: LanguageCode;
   targetLang: LanguageCode;
   terms: GlossaryTerm[];
+  hotwords?: string;
+  recentContext?: RecentContextSegment[];
 }): Promise<{ sourceText: string; translatedText: string; latencyMs: number }> {
   const startedAt = Date.now();
   const { wavBase64, rms } = encodePcm16Base64ToWavBase64(
@@ -1030,46 +1906,21 @@ export async function callDirectGeminiAudioTranslate(params: {
     return { sourceText: '', translatedText: '', latencyMs: 0 };
   }
 
-  const model = params.baseUrl?.trim() ? params.model : normalizeGeminiModel(params.model);
-  const endpoint = buildGeminiGenerateEndpoint(model, params.apiKey, params.baseUrl);
-
-  // STEP 1: Pure Verbatim Speech-to-Text (ZERO glossary injection -> eliminates PICU hallucinations!)
-  const sttPrompt = buildVerbatimTranscriptionPrompt(params.sourceLang);
-  let sttRes: SmartFetchResponse;
-  try {
-    sttRes = await smartFetch(endpoint.url, {
-      method: 'POST',
-      headers: endpoint.headers,
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { text: sttPrompt },
-              { inlineData: { mimeType: 'audio/wav', data: wavBase64 } },
-            ],
-          },
-        ],
-        generationConfig: isGemini4TextModel(model)
-          ? { thinkingConfig: { thinkingLevel: 'low' } }
-          : { temperature: 0.0 },
-      }),
-    });
-  } catch (err) {
-    throw wrapDirectFetchError(err, endpoint.url, params.baseUrl);
-  }
-
-  if (!sttRes.ok) {
-    const txt = await sttRes.text();
-    throw new Error(`Gemini Audio STT lỗi (${sttRes.status}): ${txt.slice(0, 220)}`);
-  }
-
-  const sttData = (await sttRes.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  const creds: DirectProviderCreds = {
+    provider: 'gemini',
+    apiKey: params.apiKey,
+    model: params.model,
+    baseUrl: params.baseUrl,
+    apiFormat: 'gemini',
   };
-  const rawSource =
-    sttData.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
-  const sourceText = sanitizeVerbatimTranscript(rawSource);
+
+  const sourceText = await callDirectGeminiStt({
+    creds,
+    wavBase64,
+    sourceLang: params.sourceLang,
+    hotwords: params.hotwords,
+    recentContext: params.recentContext,
+  });
 
   if (!sourceText) {
     return { sourceText: '', translatedText: '', latencyMs: Date.now() - startedAt };
@@ -1079,26 +1930,17 @@ export async function callDirectGeminiAudioTranslate(params: {
     return { sourceText, translatedText: sourceText, latencyMs: Date.now() - startedAt };
   }
 
-  // STEP 2: Faithful Medical Translation using ONLY glossary terms matching the spoken sentence!
   const systemInstruction = buildMedicalSystemInstruction({
     sourceLang: params.sourceLang,
     targetLang: params.targetLang,
     terms: params.terms,
     sourceText,
+    hotwords: params.hotwords,
+    recentContext: params.recentContext,
   });
   const translatePrompt = `Dịch chính xác nguyên nghĩa câu sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch, tuyệt đối không thêm thông tin ngoài câu gốc):\n\n${sourceText}`;
 
-  const translatedText = await callDirectGeminiFormat(
-    {
-      provider: 'gemini',
-      apiKey: params.apiKey,
-      model,
-      baseUrl: params.baseUrl,
-      apiFormat: 'gemini',
-    },
-    systemInstruction,
-    translatePrompt
-  );
+  const translatedText = await callDirectGeminiFormat(creds, systemInstruction, translatePrompt);
 
   return {
     sourceText,
@@ -1629,7 +2471,13 @@ export const standaloneStore = {
       engineMode: doc.engineMode,
       liveProvider: doc.liveProvider,
       sttProvider: doc.sttProvider,
+      groqSttEnabled: doc.groqSttEnabled,
+      groqSttAutoFallback: doc.groqSttAutoFallback,
+      sttSlowThresholdMs: doc.sttSlowThresholdMs,
       translationProvider: doc.translationProvider,
+      translationQualityMode: doc.translationQualityMode,
+      singlePassGeminiAudio: doc.singlePassGeminiAudio,
+      sessionHotwords: doc.sessionHotwords,
       summaryProvider: doc.summaryProvider,
       enableTts: doc.enableTts,
       ttsVoice: doc.ttsVoice,
@@ -1677,7 +2525,23 @@ export const standaloneStore = {
     if (p.engineMode) doc.engineMode = p.engineMode;
     if (p.liveProvider) doc.liveProvider = p.liveProvider;
     if (p.sttProvider) doc.sttProvider = p.sttProvider;
+    if (typeof p.groqSttEnabled === 'boolean') doc.groqSttEnabled = p.groqSttEnabled;
+    if (typeof p.groqSttAutoFallback === 'boolean') {
+      doc.groqSttAutoFallback = p.groqSttAutoFallback;
+    }
+    if (typeof p.sttSlowThresholdMs === 'number') {
+      doc.sttSlowThresholdMs = clampSttSlowThresholdMs(p.sttSlowThresholdMs);
+    }
     if (p.translationProvider) doc.translationProvider = p.translationProvider;
+    if (isValidTranslationQualityMode(p.translationQualityMode)) {
+      doc.translationQualityMode = p.translationQualityMode;
+    }
+    if (typeof p.singlePassGeminiAudio === 'boolean') {
+      doc.singlePassGeminiAudio = p.singlePassGeminiAudio;
+    }
+    if (typeof p.sessionHotwords === 'string') {
+      doc.sessionHotwords = sanitizeSessionHotwords(p.sessionHotwords);
+    }
     if (p.summaryProvider) doc.summaryProvider = p.summaryProvider;
     if (typeof p.enableTts === 'boolean') doc.enableTts = p.enableTts;
     if (typeof p.ttsVoice === 'string') doc.ttsVoice = p.ttsVoice.trim() || 'default';
@@ -1931,6 +2795,7 @@ export const standaloneStore = {
         claude: 'https://api.anthropic.com/v1',
         openai: 'https://api.openai.com/v1',
         grok: 'https://api.x.ai/v1',
+        groq: 'https://api.groq.com/openai/v1',
         custom: '',
       };
       baseUrl = payload.provider ? defaults[payload.provider] : '';
@@ -2689,6 +3554,10 @@ export const standaloneStore = {
     targetLang: LanguageCode;
     provider: AIProviderId;
     terms: GlossaryTerm[];
+    hotwords?: string;
+    recentContext?: RecentContextSegment[];
+    qualityMode?: TranslationQualityMode;
+    onPartial?: (partialText: string) => void;
   }): Promise<{
     translatedText: string;
     latencyMs: number;
@@ -2698,6 +3567,7 @@ export const standaloneStore = {
   }> {
     await this.requireAuth(params.token);
     const startedAt = Date.now();
+    const doc = getSettingsDoc();
     const candidates = await resolveStandaloneKeyCandidates(params.token, params.provider);
 
     if (candidates.length === 0) {
@@ -2706,16 +3576,25 @@ export const standaloneStore = {
       );
     }
 
+    const effectiveHotwords = params.hotwords ?? doc.sessionHotwords;
+    const effectiveQuality = params.qualityMode ?? doc.translationQualityMode;
+
     const sys = buildMedicalSystemInstruction({
       sourceLang: params.sourceLang,
       targetLang: params.targetLang,
       terms: params.terms,
       sourceText: params.text,
+      hotwords: effectiveHotwords,
+      recentContext: params.recentContext,
     });
     const prompt = `Dịch chính xác nguyên nghĩa câu sau từ ${LANGUAGES[params.sourceLang].nameVi} sang ${LANGUAGES[params.targetLang].nameVi} (chỉ trả về bản dịch, tuyệt đối không thêm thông tin ngoài câu gốc):\n\n${params.text}`;
     const execRes = await executeStandaloneWithFailover({
       candidates,
-      run: (creds) => callDirectBrowserAI(creds, sys, prompt),
+      run: (creds) =>
+        callDirectBrowserAI(creds, sys, prompt, {
+          qualityMode: effectiveQuality,
+          onPartial: params.onPartial,
+        }),
     });
     const translatedText = execRes.result;
     const matchedTerms = matchGlossaryTerms({

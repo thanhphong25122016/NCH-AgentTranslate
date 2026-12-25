@@ -33,12 +33,20 @@ import {
 import { api, getRuntimeMode } from '../lib/api';
 import { getNativeShellKind, isNativeNoCorsShell } from '../lib/nativeHttp';
 
-const ADMIN_PROVIDER_ORDER: AIProviderId[] = ['custom', 'gemini', 'claude', 'openai', 'grok'];
+const ADMIN_PROVIDER_ORDER: AIProviderId[] = [
+  'custom',
+  'groq',
+  'gemini',
+  'claude',
+  'openai',
+  'grok',
+];
 const OFFICIAL_PROVIDER_ORDER: AIProviderId[] = [...OFFICIAL_AI_PROVIDERS];
 const RELEASES_URL = 'https://github.com/thanhphong25122016/NCH-AgentTranslate/releases/latest';
 
 const SOURCE_LABELS: Record<AIProviderId, { short: string; tag?: string }> = {
   custom: { short: 'Cổng ngoài (KingOfAPI / OpenRouter...)', tag: 'Giá ưu đãi' },
+  groq: { short: 'Groq Whisper (STT Siêu tốc)', tag: '~0.4s/câu' },
   gemini: { short: 'Google Gemini (Chính hãng)' },
   claude: { short: 'Anthropic Claude (Chính hãng)' },
   openai: { short: 'OpenAI GPT (Chính hãng)' },
@@ -50,6 +58,7 @@ const OFFICIAL_KEY_HINTS: Record<AIProviderId, string> = {
   openai: 'sk-...',
   claude: 'sk-ant-...',
   grok: 'xai-...',
+  groq: 'gsk_...',
   custom: 'sk-... (kèm Base URL)',
 };
 
@@ -71,28 +80,36 @@ interface GatewayPreset {
 
 const GATEWAY_PRESETS: GatewayPreset[] = [
   {
-    id: 'kingofapi-gemini',
-    label: 'KingOfAPI · Gemini 4 Neon',
+    id: 'kingofapi-haiku55',
+    label: 'KingOfAPI · Claude Haiku 5.5 (Nhanh — Khuyên dùng)',
     baseUrl: 'https://api.kingofapi.store',
-    model: 'gemini-4-neon',
+    model: 'claude-haiku-5-5',
     apiFormat: 'auto',
-    keyLabel: 'KingOfAPI Gemini 4 Neon',
+    keyLabel: 'KingOfAPI Claude Haiku 5.5',
   },
   {
-    id: 'kingofapi-claude55',
-    label: 'KingOfAPI · Claude Sonnet 5.5',
+    id: 'kingofapi-sonnet55',
+    label: 'KingOfAPI · Claude Sonnet 5.5 (Học thuật)',
     baseUrl: 'https://api.kingofapi.store',
     model: 'claude-sonnet-5-5',
     apiFormat: 'auto',
     keyLabel: 'KingOfAPI Claude Sonnet 5.5',
   },
   {
-    id: 'kingofapi-claude46',
-    label: 'KingOfAPI · Claude Sonnet 4.6',
+    id: 'kingofapi-gpt63astra',
+    label: 'KingOfAPI · GPT 6.3 Astra (Trang trọng)',
     baseUrl: 'https://api.kingofapi.store',
-    model: 'claude-sonnet-4-6',
+    model: 'gpt-6.3-astra',
     apiFormat: 'auto',
-    keyLabel: 'KingOfAPI Claude Sonnet 4.6',
+    keyLabel: 'KingOfAPI GPT 6.3 Astra',
+  },
+  {
+    id: 'kingofapi-gpt6luna',
+    label: 'KingOfAPI · GPT 6 Luna (Siêu tiết kiệm)',
+    baseUrl: 'https://api.kingofapi.store',
+    model: 'gpt-6-luna',
+    apiFormat: 'auto',
+    keyLabel: 'KingOfAPI GPT 6 Luna',
   },
   {
     id: 'openrouter',
@@ -142,7 +159,7 @@ const createDefaultWizard = (
         label: '',
         apiKey: '',
         baseUrl: 'https://api.kingofapi.store',
-        model: settings?.providers.custom.model || 'gemini-4-neon',
+        model: settings?.providers.custom.model || 'claude-haiku-5-5',
         apiFormat: 'auto',
         showSecret: false,
         showAdvanced: false,
@@ -714,7 +731,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     Các cổng ngoài như <code>kingofapi.store</code> thường chặn kết nối trực tiếp từ
                     trình duyệt (lỗi CORS <code>Failed to fetch</code>). Để dùng{' '}
                     <strong>KingOfAPI không bị chặn CORS</strong>, bạn chỉ cần mở bằng{' '}
-                    <strong>Ứng dụng cài đặt Windows (.exe) hoặc Android (.apk) v1.6.0</strong>!
+                    <strong>Ứng dụng cài đặt Windows (.exe) hoặc Android (.apk) v1.7.0</strong>!
                   </div>
                   <a
                     href={RELEASES_URL}
@@ -723,7 +740,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     className="btn btn--primary btn--sm"
                     style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
                   >
-                    <Download size={13} /> Tải bản Windows / APK v1.6.0
+                    <Download size={13} /> Tải bản Windows / APK v1.7.0
                   </a>
                 </div>
               )}
@@ -1159,7 +1176,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                   rel="noreferrer"
                   style={{ color: '#1d4ed8', fontWeight: 700 }}
                 >
-                  bản Windows (.exe) hoặc Android (.apk) v1.6.0
+                  bản Windows (.exe) hoặc Android (.apk) v1.7.0
                 </a>{' '}
                 hoặc nhập địa chỉ Máy chủ nội bộ ở phía trên.
               </>
