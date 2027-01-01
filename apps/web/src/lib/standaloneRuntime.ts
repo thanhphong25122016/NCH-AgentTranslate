@@ -669,6 +669,30 @@ export async function resolveStandaloneEffectiveProvider(
   return { provider: preferred };
 }
 
+/**
+ * Exports ordered runtime key candidates for Chrome Extension sync.
+ * Strictly returns an empty map for unauthenticated guests, preserving First-Run Admin Setup
+ * and RBAC boundaries (the Extension UI never exposes admin secrets/gateways to non-admins).
+ */
+export async function exportStandaloneKeyPoolForExtension(
+  token: string
+): Promise<Partial<Record<AIProviderId, DirectProviderCreds[]>>> {
+  await ensureSeeded();
+  const user = await standaloneStore.getUserByToken(token);
+  if (!user) return {};
+
+  const providers: AIProviderId[] = ['gemini', 'groq', 'openai', 'claude', 'grok', 'custom'];
+  const out: Partial<Record<AIProviderId, DirectProviderCreds[]>> = {};
+  for (const p of providers) {
+    const candidates = await resolveStandaloneKeyCandidates(token, p);
+    const usable = candidates.filter((c) => Boolean(c.apiKey?.trim()) || (p === 'custom' && Boolean(c.baseUrl?.trim())));
+    if (usable.length > 0) {
+      out[p] = usable;
+    }
+  }
+  return out;
+}
+
 export async function executeStandaloneWithFailover<T>(params: {
   candidates: DirectProviderCreds[];
   run: (creds: DirectProviderCreds) => Promise<T>;
@@ -714,7 +738,7 @@ function wrapDirectFetchError(err: unknown, url: string, customBaseUrl?: string)
     customBaseUrl?.trim()
   ) {
     return new Error(
-      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy mở ứng dụng bản cài đặt Windows (.exe) hoặc Android (.apk) v1.7.0 (có kết nối Native không chặn CORS) — hoặc chạy Máy chủ nội bộ để kết nối ổn định 100%.`
+      `Trình duyệt Web bị cổng ${customBaseUrl.trim()} chặn bảo mật CORS (${raw}). Hãy cài Chrome Extension NCH-AgentTranslate v1.8.0 (dùng ngay trên Web không bị chặn CORS), hoặc mở ứng dụng Windows (.exe) / macOS (.dmg) / Android (.apk) v1.8.0, hoặc chạy Máy chủ nội bộ.`
     );
   }
   if (/failed to fetch|networkerror|load failed/i.test(raw)) {

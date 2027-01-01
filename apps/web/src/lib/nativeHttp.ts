@@ -2,10 +2,13 @@
  * Native-first HTTP transport for NCH-AgentTranslate:
  * - On Windows / macOS Desktop (Tauri v2): routes via Rust `native_http_request` (reqwest) -> ZERO CORS!
  * - On Android / iOS Mobile (Capacitor): routes via `CapacitorHttp.request` (OkHttp / URLSession) -> ZERO CORS!
+ * - On Chrome with NCH-AgentTranslate Extension (MV3): routes cross-origin AI requests via Background Worker -> ZERO CORS!
  * - On regular Web browsers: uses standard `fetch()`.
  */
 
-export type NativeShellKind = 'desktop' | 'mobile' | 'web';
+export type NativeShellKind = 'desktop' | 'mobile' | 'extension' | 'web';
+
+export const NCH_EXT_BRIDGE_CHANNEL = 'nch-ext-bridge';
 
 interface TauriInvokeGlobal {
   __TAURI__?: {
@@ -29,6 +32,127 @@ interface TauriInvokeGlobal {
         }) => Promise<{ status: number; data: unknown }>;
       };
     };
+  };
+}
+
+let detectedExtensionVersion: string | null = null;
+const bridgeListeners = new Set<(version: string | null) => void>();
+let bridgeListenerInstalled = false;
+
+interface PendingProxyReq {
+  resolve: (res: SmartFetchResponse) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const pendingProxyRequests = new Map<string, PendingProxyReq>();
+
+function notifyBridgeListeners(version: string | null): void {
+  if (detectedExtensionVersion === version) return;
+  detectedExtensionVersion = version;
+  for (const cb of bridgeListeners) {
+    try {
+      cb(version);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+function readDomExtensionVersion(): string | null {
+  if (typeof document === 'undefined') return null;
+  const v = document.documentElement?.dataset?.nchExtensionVersion?.trim();
+  return v || null;
+}
+
+function ensureExtensionBridgeListener(): void {
+  if (bridgeListenerInstalled || typeof window === 'undefined') return;
+  bridgeListenerInstalled = true;
+
+  const existing = readDomExtensionVersion();
+  if (existing) {
+    detectedExtensionVersion = existing;
+  }
+
+  window.addEventListener('message', (event: MessageEvent) => {
+    if (event.source !== window) return;
+    if (window.location.origin !== 'null' && event.origin !== window.location.origin) return;
+    const msg = event.data as {
+      channel?: string;
+      direction?: string;
+      type?: string;
+      version?: string;
+      requestId?: string;
+      result?: { ok?: boolean; status?: number; body?: string; error?: string };
+    } | null;
+    if (!msg || msg.channel !== NCH_EXT_BRIDGE_CHANNEL || msg.direction !== 'ext-to-web') return;
+
+    if (msg.type === 'BRIDGE_READY') {
+      const ver = typeof msg.version === 'string' && msg.version.trim() ? msg.version.trim() : '1.8.0';
+      notifyBridgeListeners(ver);
+      return;
+    }
+
+    if (msg.type === 'PROXY_FETCH_RESULT' && msg.requestId) {
+      const pending = pendingProxyRequests.get(msg.requestId);
+      if (!pending) return;
+      pendingProxyRequests.delete(msg.requestId);
+      clearTimeout(pending.timer);
+
+      const res = msg.result;
+      if (!res || res.error) {
+        pending.reject(new Error(res?.error || 'Lỗi chuyển tiếp API qua Chrome Extension.'));
+        return;
+      }
+      const status = Number(res.status ?? 0);
+      const bodyStr = typeof res.body === 'string' ? res.body : '';
+      pending.resolve({
+        ok: Boolean(res.ok),
+        status,
+        text: async () => bodyStr,
+        json: async <T = unknown>() => JSON.parse(bodyStr || '{}') as T,
+      });
+    }
+  });
+
+  // Ping content script in case it initialized before this module loaded
+  try {
+    const targetOrigin = window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+    window.postMessage(
+      {
+        channel: NCH_EXT_BRIDGE_CHANNEL,
+        direction: 'web-to-ext',
+        type: 'PING',
+      },
+      targetOrigin
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export function getExtensionBridgeVersion(): string | null {
+  ensureExtensionBridgeListener();
+  if (detectedExtensionVersion) return detectedExtensionVersion;
+  const domVer = readDomExtensionVersion();
+  if (domVer) {
+    detectedExtensionVersion = domVer;
+    return domVer;
+  }
+  return null;
+}
+
+export function isExtensionBridgeDetected(): boolean {
+  return Boolean(getExtensionBridgeVersion());
+}
+
+export function onExtensionBridgeChange(cb: (version: string | null) => void): () => void {
+  ensureExtensionBridgeListener();
+  bridgeListeners.add(cb);
+  const current = getExtensionBridgeVersion();
+  if (current) cb(current);
+  return () => {
+    bridgeListeners.delete(cb);
   };
 }
 
@@ -68,6 +192,9 @@ export function getNativeShellKind(): NativeShellKind {
   ) {
     return 'mobile';
   }
+  if (isExtensionBridgeDetected()) {
+    return 'extension';
+  }
   return 'web';
 }
 
@@ -80,6 +207,58 @@ export interface SmartFetchResponse {
   status: number;
   text: () => Promise<string>;
   json: <T = unknown>() => Promise<T>;
+}
+
+function isCrossOriginHttpUrl(url: string): boolean {
+  if (typeof window === 'undefined') return false;
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    return new URL(url).origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function extensionProxyFetch(
+  url: string,
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+  }
+): Promise<SmartFetchResponse> {
+  ensureExtensionBridgeListener();
+  const timeoutMs = init.timeoutMs ?? 60_000;
+  const requestId = `nch-px-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+
+  return new Promise<SmartFetchResponse>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingProxyRequests.delete(requestId);
+      reject(new Error(`Quá thời gian chờ (${Math.round(timeoutMs / 1000)}s) khi gọi API qua Chrome Extension.`));
+    }, timeoutMs + 2000);
+
+    pendingProxyRequests.set(requestId, { resolve, reject, timer });
+
+    const targetOrigin =
+      window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+    window.postMessage(
+      {
+        channel: NCH_EXT_BRIDGE_CHANNEL,
+        direction: 'web-to-ext',
+        type: 'PROXY_FETCH',
+        requestId,
+        payload: {
+          url,
+          method: init.method,
+          headers: init.headers,
+          body: init.body,
+          timeoutMs,
+        },
+      },
+      targetOrigin
+    );
+  });
 }
 
 export async function smartFetch(
@@ -143,7 +322,17 @@ export async function smartFetch(
     };
   }
 
-  // 3. Standard Web Browser fetch()
+  // 3. Chrome Extension MV3 Background Service Worker bridge (ZERO CORS on GitHub Pages!)
+  if (isExtensionBridgeDetected() && isCrossOriginHttpUrl(url)) {
+    return extensionProxyFetch(url, {
+      method,
+      headers,
+      body: init?.body,
+      timeoutMs: init?.timeoutMs,
+    });
+  }
+
+  // 4. Standard Web Browser fetch()
   const res = await fetch(url, {
     method,
     headers,

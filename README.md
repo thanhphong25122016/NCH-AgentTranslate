@@ -6,9 +6,14 @@
 
 ---
 
-## Tính năng nổi bật (Cập nhật `v1.7.0`)
+## Tính năng nổi bật (Cập nhật `v1.8.0`)
 
-- **Nhận diện tiếng Việt mượt hơn, ngắt câu thông minh & Dịch tốc độ cao (mới ở `v1.7.0`):**
+- **Chrome Extension (Manifest V3) đồng bộ 2 chiều với bản Web GitHub Pages (mới ở `v1.8.0`):**
+  - **Kết nối 2 chiều & Mở khóa không chặn CORS ngay trên GitHub Pages:** Tự động đồng bộ tài khoản, cài đặt AI (Gemini, Groq Whisper, KingOfAPI `claude-haiku-5-5` / `claude-sonnet-5-5` / `gpt-6.3-astra`), `Session Hotwords` và toàn bộ Từ điển Y khoa giữa bản Web (`https://thanhphong25122016.github.io/NCH-AgentTranslate/` hoặc Máy chủ nội bộ) và Extension; chuyển tiếp lệnh gọi cổng API bên thứ 3 (KingOfAPI...) qua Background Worker nên **không bị trình duyệt chặn CORS**.
+  - **Dịch âm thanh trực tiếp từ Tab trình duyệt (`chrome.tabCapture`):** Bấm 1 chạm trên biểu tượng Extension để thu âm trực tiếp YouTube, Google Meet, Zoom Web, MS Teams, bài giảng trực tuyến (vẫn giữ nguyên tiếng phát ra loa/tai nghe để nghe bình thường) → đi qua Smart Soft-Boundary VAD `v1.7.0` + Groq Whisper / Gemini / KingOfAPI dịch thời gian thực.
+  - **Lớp phụ đề nổi (Floating Subtitle Overlay) & Thanh bên Chrome Side Panel:** Phụ đề nổi bọc Shadow DOM ngay phía dưới trang web đang xem (kéo thả vị trí tự do, bật/tắt/thu gọn, chỉnh cỡ chữ `A-`/`A+`, chọn **Song ngữ / Chỉ bản dịch**, bôi đậm thuật ngữ Y khoa). Thanh bên **Chrome Side Panel** mở gọn cạnh trang web để đổi nhanh `Haiku 5.5` / `Sonnet 5.5` / `GPT 6.3 Astra`, bật/tắt Groq Whisper, chỉnh nhịp nghe và nhập `Session Hotwords`.
+  - **Dịch nhanh đoạn chữ bôi đen trên mọi trang web:** Bôi đen bất kỳ đoạn văn bản nước ngoài nào (PubMed, UpToDate, NEJM, email...) → bấm nút nổi **✨ Dịch Y khoa NCH** hoặc chuột phải *"Dịch bằng NCH-AgentTranslate"* để dịch ngay theo Từ điển Y khoa kèm Sao chép & Đọc giọng nói (TTS).
+- **Nhận diện tiếng Việt mượt hơn, ngắt câu thông minh & Dịch tốc độ cao (`v1.7.0`):**
   - **Cửa sổ Ngắt câu Mềm Thông minh (Smart Soft-Boundary VAD):** Tự động tìm nhịp ngắt thở tự nhiên (`0.24s – 0.45s`) khi câu nói dài quá 65% giới hạn và **giữ chồng lấn `0.26s` âm thanh cuối đoạn** khi bắt buộc cắt dài — hạn chế tối đa lỗi cắt ngang giữa tên riêng hoặc giữa từ tiếng Việt.
   - **Nhớ ngữ cảnh 2 câu liền trước & Danh sách Tên riêng / Từ khóa phiên (`Session Hotwords`):** Tự động nối mạch văn giữa các đoạn bị ngắt, làm gọn từ lặp ngập ngừng văn nói (*"ờ", "à", "cái cái"*), nhận diện chính xác tên bệnh viện, bác sĩ, đơn vị đối tác ngay cả khi giọng đọc nhanh hoặc micro hơi méo âm.
   - **Tích hợp Groq Whisper (`whisper-large-v3-turbo`) — Tùy chọn Bật/Tắt & Tự động cứu nguy khi chậm/quá tải:**
@@ -77,10 +82,19 @@ powershell -ExecutionPolicy Bypass -File deploy\install-windows.ps1
 
 3. Sau khi hoàn tất, chỉ cần **nhấn đúp vào file `NCH-Start-Server.bat`** vừa tạo — trình duyệt sẽ tự động mở ứng dụng tại `http://localhost:3080`.
 
-### Cách 3: Tải App cài đặt cho Windows (`.exe`), macOS (`.dmg`), Android (`.apk`) và iPhone/iPad (PWA)
+### Cách 3 (Dịch trực tiếp trên Chrome & Mở khóa KingOfAPI không CORS): Cài Chrome Extension trong 3 bước siêu dễ
+
+Dành cho người dùng không rành code (hỗ trợ Google Chrome, Microsoft Edge, Brave trên Windows & macOS):
+
+1. **Tải & giải nén:** Vào mục **Releases `v1.8.0`** trên GitHub, tải file **`NCH-AgentTranslate-1.8.0-Chrome-Extension.zip`** rồi giải nén ra một thư mục cố định trên máy tính *(không xóa thư mục này sau khi cài)*.
+2. **Bật chế độ Tiện ích trên Chrome:** Mở trình duyệt Chrome, gõ lên thanh địa chỉ `chrome://extensions` → bật công tắc **Chế độ dành cho nhà phát triển (Developer mode)** ở góc trên bên phải.
+3. **Nạp tiện ích & Ghim 1 chạm:** Bấm nút **Tải tiện ích đã giải nén (Load unpacked)** → chọn thư mục vừa giải nén (chứa file `manifest.json`) → bấm biểu tượng mảnh ghép trên góc phải thanh Chrome và **Ghim (Pin) NCH-AgentTranslate**.
+   - Mở trang Web [`https://thanhphong25122016.github.io/NCH-AgentTranslate/`](https://thanhphong25122016.github.io/NCH-AgentTranslate/) để đăng nhập & nhập API Key 1 lần — Extension tự đồng bộ tài khoản, từ điển Y khoa, `Session Hotwords` và mở khóa **Chrome Extension (Không CORS)** ngay trên trang Web!
+
+### Cách 4: Tải App cài đặt cho Windows (`.exe`), macOS (`.dmg`), Android (`.apk`) và iPhone/iPad (PWA)
 
 - **Windows (`.exe` / `.msi`), macOS Universal (`.dmg`), Android (`.apk`):**
-  - Tải trực tiếp từ mục **Releases** trên GitHub `NCH-AgentTranslate` (hoặc chạy tay tại tab **Actions → CI & Cross-Platform Installers → Run workflow** / tạo tag `v1.7.0`).
+  - Tải trực tiếp từ mục **Releases** trên GitHub `NCH-AgentTranslate` (hoặc chạy tay tại tab **Actions → CI & Cross-Platform Installers → Run workflow** / tạo tag `v1.8.0`).
   - Khi mở App trên máy tính/Android, vào mục **Cài đặt → Địa chỉ Máy chủ Bệnh viện** để trỏ về địa chỉ máy chủ cơ quan của bạn (VD: `https://translate.benhviennhi.org.vn`), hoặc dùng ngay ở **chế độ Độc lập** mà không cần máy chủ.
 - **iPhone / iPad (Miễn phí không cần Apple Developer):**
   - Mở địa chỉ máy chủ bằng **Safari** → nhấn nút **Chia sẻ (Share)** → chọn **Thêm vào Màn hình chính (Add to Home Screen)**. Biểu tượng `NCH-Translate` sẽ xuất hiện và hoạt động như ứng dụng gốc.
@@ -94,7 +108,7 @@ Hệ thống **không còn dùng mật khẩu mặc định công khai**. Mọi 
 1. **Khởi tạo Quản trị lần đầu (`admin`):**
    - **Trên giao diện ứng dụng / Web / Desktop / Android:** Ở lần mở đầu tiên khi hệ thống chưa có tài khoản quản trị, màn hình **Khởi tạo Quản trị viên lần đầu** sẽ tự động hiện lên để chủ sở hữu tự đặt **Tên đăng nhập** và **Mật khẩu mạnh riêng**.
    - **Triển khai máy chủ tự động (Headless / Docker):** Quản trị viên hạ tầng có thể khai báo sẵn `NCH_ADMIN_USERNAME` và `NCH_ADMIN_PASSWORD` trong file `.env` trước khi chạy lần đầu (mật khẩu phải đạt tiêu chuẩn mật khẩu mạnh bên dưới). Nếu để trống `NCH_ADMIN_PASSWORD`, máy chủ sẽ mở màn hình Khởi tạo lần đầu ngay trên trình duyệt.
-   - **Tương thích nâng cấp:** Các hệ thống đã khởi tạo và đổi mật khẩu ở phiên bản trước (`v1.6.0` trở về trước) sẽ được giữ nguyên toàn bộ tài khoản, từ điển và API Key khi nâng cấp lên `v1.7.0`.
+   - **Tương thích nâng cấp:** Các hệ thống đã khởi tạo và đổi mật khẩu ở phiên bản trước (`v1.7.0` trở về trước) sẽ được giữ nguyên toàn bộ tài khoản, từ điển và API Key khi nâng cấp lên `v1.8.0`.
    - Sau khi đăng nhập, mở tab **Quản trị** để tạo tài khoản cho bác sĩ/thư ký, **cấp hoặc thu hồi quyền Biên tập viên (`editor`)**, khóa/mở khóa tài khoản, đặt lại mật khẩu, và quản lý kho **API Quản trị mặc định** (bao gồm cả cổng API bên thứ 3 như KingOfAPI / OpenRouter / Ollama).
 2. **Biên tập viên Từ điển (`editor`):**
    - Được phép trực tiếp thêm/sửa/xóa thuật ngữ Y khoa, tạo chuyên khoa mới, **Nhập file Excel (`.xlsx`) / `.csv`**, và **Phê duyệt các đề xuất đóng góp** của đồng nghiệp. Mọi thuật ngữ bổ sung đều tự động ghi nhận tên người đóng góp.
@@ -116,6 +130,10 @@ Hệ thống **không còn dùng mật khẩu mặc định công khai**. Mọi 
   - Luôn truy cập qua **HTTPS** (dùng `Caddy HTTPS` tích hợp sẵn trong `deploy/docker-compose.yml`) khi triển khai trong mạng LAN bệnh viện hoặc Internet để bảo vệ mật khẩu đăng nhập và cho phép trình duyệt cấp quyền Micro.
 - **Giới hạn phân quyền API bên thứ 3:**
   - Chỉ tài khoản Quản trị cao nhất (`admin`) mới có quyền cấu hình `baseUrl`, cổng ngoài (KingOfAPI / OpenRouter / Ollama / Custom), giao thức `apiFormat`, và quét danh sách model `/models`. Mọi yêu cầu trái quyền từ tài khoản cấp dưới đều bị chặn với mã lỗi `HTTP 403`.
+- **Bảo mật Chrome Extension Manifest V3 (Quyền tối thiểu & Cô lập nguồn):**
+  - Cầu nối đồng bộ & chuyển tiếp HTTP chống CORS (`web-bridge.js`) **chỉ chạy trên đúng trang Web NCH-AgentTranslate** (`thanhphong25122016.github.io/NCH-AgentTranslate/*` hoặc địa chỉ Máy chủ nội bộ do bạn chủ động thêm và cấp quyền); các trang web bên ngoài tuyệt đối không thể đọc API Key hay lợi dụng gọi proxy.
+  - Background Worker áp dụng **Allowlist tên miền AI chặt chẽ** (chỉ cho phép gọi cổng AI chính thức, Máy chủ nội bộ và cổng ngoài do `admin` khai báo), luôn đặt `credentials: 'omit'` (không gửi kèm cookie trình duyệt), chặn `file://`, `chrome://`, địa chỉ metadata nội bộ (`169.254.169.254`).
+  - Nút dịch chữ bôi đen tự động bỏ qua toàn bộ ô nhập mật khẩu và ô nhập liệu; giao diện Side Panel / Popup không bao giờ hiển thị khóa bí mật hay cấu hình cổng ngoài cho tài khoản không phải `admin`.
 - **An toàn Nhập / Xuất file Từ điển Excel & CSV (cả Máy chủ & Độc lập):**
   - Không dùng gói `xlsx` (SheetJS) cũ; sử dụng thư viện đọc/ghi `.xlsx` thuần an toàn (`read-excel-file` & `write-excel-file`) dùng chung bộ kiểm tra an toàn trong `@nch/shared`.
   - Tự động giới hạn dung lượng file tối đa **5 MB**, chặn file `.xls` đời cũ (OLE2), tối đa **5.000 dòng / 30 cột**, độ dài mỗi ô tối đa **500 ký tự**, kiểm tra chống ZIP-bomb/path traversal trước khi giải nén `.xlsx`, và vô hiệu hóa **Excel/CSV Formula Injection** (`=`, `+`, `-`, `@` ở đầu ô) ở cả chiều xuất lẫn chiều nhập.
@@ -134,11 +152,12 @@ Hệ thống **không còn dùng mật khẩu mặc định công khai**. Mọi 
 
 ```text
 NCH-AgentTranslate/
-├── packages/shared/       # Kiểu dữ liệu, preset nhịp nghe/hiển thị, VAD, bộ kiểm tra Excel/ZIP an toàn & 154 thuật ngữ Nhi khoa
-├── apps/server/           # Máy chủ Node.js (Fastify + WebSocket + SQLite + AES-256 + Đa AI + Xuất Word/Excel/SRT)
-├── apps/web/              # Giao diện Web/PWA (React 19 + TypeScript + Audio PCM 16kHz + Dual-Screen LED + Excel độc lập)
-├── apps/desktop/          # Cấu hình Tauri 2.0 đóng gói Windows (.exe/.msi) & macOS Universal (.dmg)
-├── apps/mobile/           # Cấu hình Capacitor đóng gói Android (.apk) & iOS
-├── deploy/                # Docker Compose, Caddy HTTPS, script cài tự động Ubuntu & Windows
-└── .github/workflows/     # GitHub Actions kiểm thử và đóng gói tự động đa nền tảng
+├── packages/shared/        # Kiểu dữ liệu, preset nhịp nghe/hiển thị, VAD, bộ kiểm tra Excel/ZIP an toàn & 154 thuật ngữ Nhi khoa
+├── apps/server/            # Máy chủ Node.js (Fastify + WebSocket + SQLite + AES-256 + Đa AI + Xuất Word/Excel/SRT)
+├── apps/web/               # Giao diện Web/PWA (React 19 + TypeScript + Audio PCM 16kHz + Dual-Screen LED + Cầu nối Extension)
+├── apps/chrome-extension/  # Chrome Extension MV3 (Tab Audio Capture, Phụ đề nổi Shadow DOM, Side Panel, Dịch bôi đen, Không CORS)
+├── apps/desktop/           # Cấu hình Tauri 2.0 đóng gói Windows (.exe/.msi) & macOS Universal (.dmg)
+├── apps/mobile/            # Cấu hình Capacitor đóng gói Android (.apk) & iOS
+├── deploy/                 # Docker Compose, Caddy HTTPS, script cài tự động Ubuntu & Windows
+└── .github/workflows/      # GitHub Actions kiểm thử và đóng gói tự động đa nền tảng (Windows, macOS, Android, Chrome Extension)
 ```

@@ -1,21 +1,23 @@
 {
   "name": "nch-agent-translate",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": true,
-  "description": "NCH-AgentTranslate — Hệ thống Phiên dịch Y tế Thời gian thực Đa nền tảng (Server-First + Web/PWA + Desktop + Mobile)",
+  "description": "NCH-AgentTranslate — Hệ thống Phiên dịch Y tế Thời gian thực Đa nền tảng (Server-First + Web/PWA + Chrome Extension + Desktop + Mobile)",
   "workspaces": [
     "packages/shared",
     "apps/server",
-    "apps/web"
+    "apps/web",
+    "apps/chrome-extension"
   ],
   "scripts": {
     "dev": "concurrently -n server,web -c cyan,green \"npm run dev -w @nch/server\" \"npm run dev -w @nch/web\"",
     "dev:server": "npm run dev -w @nch/server",
     "dev:web": "npm run dev -w @nch/web",
-    "build": "npm run build -w @nch/shared && npm run build -w @nch/web && npm run build -w @nch/server",
+    "build": "npm run build -w @nch/shared && npm run build -w @nch/web && npm run build -w @nch/server && npm run build -w @nch/chrome-extension",
+    "build:extension": "npm run build -w @nch/shared && npm run package -w @nch/chrome-extension",
     "start": "npm run start -w @nch/server",
-    "test": "npm run test -w @nch/shared && npm run test -w @nch/server",
-    "typecheck": "npm run build -w @nch/shared && npm run typecheck -w @nch/server && npm run typecheck -w @nch/web"
+    "test": "npm run test -w @nch/shared && npm run test -w @nch/server && npm run test -w @nch/chrome-extension",
+    "typecheck": "npm run build -w @nch/shared && npm run typecheck -w @nch/server && npm run typecheck -w @nch/web && npm run typecheck -w @nch/chrome-extension"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

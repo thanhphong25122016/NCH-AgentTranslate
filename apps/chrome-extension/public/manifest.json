@@ -1,0 +1,83 @@
+{
+  "manifest_version": 3,
+  "name": "NCH-AgentTranslate — Phiên dịch AI Y khoa",
+  "short_name": "NCH-Translate",
+  "version": "1.8.0",
+  "description": "Phiên dịch âm thanh trực tiếp từ Tab trình duyệt (YouTube, Meet, Zoom, Teams), phụ đề nổi Y khoa, dịch chữ bôi đen và kết nối không CORS với NCH-AgentTranslate.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "NCH-AgentTranslate — Dịch Tab & Mở Thanh bên",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "activeTab",
+    "tabCapture",
+    "offscreen",
+    "sidePanel",
+    "contextMenus",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://thanhphong25122016.github.io/*",
+    "https://generativelanguage.googleapis.com/*",
+    "https://api.groq.com/*",
+    "https://api.openai.com/*",
+    "https://api.anthropic.com/*",
+    "https://api.x.ai/*",
+    "https://api.kingofapi.store/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "http://192.168.*/*",
+    "http://10.*/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://thanhphong25122016.github.io/NCH-AgentTranslate/*"
+      ],
+      "js": ["web-bridge.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://*/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "exclude_matches": [
+        "https://thanhphong25122016.github.io/NCH-AgentTranslate/*"
+      ],
+      "js": ["page-overlay.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+T"
+      },
+      "description": "Mở nhanh NCH-AgentTranslate để bắt đầu dịch âm thanh Tab hiện tại"
+    }
+  }
+}

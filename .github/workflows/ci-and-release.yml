@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Chọn nền tảng cần đóng gói (all / desktop / android)'
+        description: 'Chọn nền tảng cần đóng gói (all / desktop / android / extension)'
         required: false
         default: 'all'
         type: choice
@@ -17,13 +17,14 @@ on:
           - all
           - desktop
           - android
+          - extension
 
 permissions:
   contents: write
 
 jobs:
   test-and-build:
-    name: Build & Test (Server + Web + Shared)
+    name: Build & Test (Server + Web + Shared + Chrome Extension)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +35,29 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+
+  build-chrome-extension:
+    name: Build Chrome Extension (.zip)
+    needs: test-and-build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'extension' || inputs.target == ''))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm run build:extension
+      - name: Verify Chrome Extension ZIP package
+        run: |
+          ls -lh apps/chrome-extension/release/
+          python3 -m zipfile -l apps/chrome-extension/release/NCH-AgentTranslate-1.8.0-Chrome-Extension.zip
+      - name: Upload Chrome Extension Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NCH-AgentTranslate-Chrome-Extension
+          path: apps/chrome-extension/release/NCH-AgentTranslate-1.8.0-Chrome-Extension.zip
+          if-no-files-found: error
 
   build-desktop:
     name: Build Desktop Installer (${{ matrix.label }})
@@ -122,7 +146,7 @@ jobs:
               open(p, "w").write(s)
           g = "android/app/build.gradle"
           gs = open(g).read()
-          gs = gs.replace("versionCode 1", "versionCode 170", 1).replace("versionName \"1.0\"", "versionName \"1.7.0\"", 1)
+          gs = gs.replace("versionCode 1", "versionCode 180", 1).replace("versionName \"1.0\"", "versionName \"1.8.0\"", 1)
           open(g, "w").write(gs)
           '
           npx cap sync android
@@ -136,18 +160,18 @@ jobs:
             echo "::error::Gradle build failed: ${ERR}"
             exit 1
           fi
-          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/NCH-AgentTranslate-1.7.0-Android.apk
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/NCH-AgentTranslate-1.8.0-Android.apk
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: NCH-AgentTranslate-Android-APK
-          path: apps/mobile/android/app/build/outputs/apk/debug/NCH-AgentTranslate-1.7.0-Android.apk
+          path: apps/mobile/android/app/build/outputs/apk/debug/NCH-AgentTranslate-1.8.0-Android.apk
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-desktop, build-android-apk]
-    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-desktop.result == 'success' || needs.build-android-apk.result == 'success')
+    needs: [build-desktop, build-android-apk, build-chrome-extension]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-desktop.result == 'success' || needs.build-android-apk.result == 'success' || needs.build-chrome-extension.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -157,7 +181,7 @@ jobs:
       - name: Flatten installer files for Release upload
         run: |
           mkdir -p release-files
-          find release-artifacts -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.apk' \) -exec cp {} release-files/ \;
+          find release-artifacts -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.apk' -o -name '*.zip' \) -exec cp {} release-files/ \;
           ls -lh release-files/
       - uses: softprops/action-gh-release@v2
         with:

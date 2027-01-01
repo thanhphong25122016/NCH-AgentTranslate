@@ -307,7 +307,7 @@ test('RBAC: Admin setup, Editor role grant, protected Glossary edits, Excel uplo
     const healthRes = await app.inject({ method: 'GET', url: '/api/health' });
     assert.equal(healthRes.statusCode, 200);
     assert.equal(healthRes.json().status, 'ok');
-    assert.equal(healthRes.json().version, '1.7.0');
+    assert.equal(healthRes.json().version, '1.8.0');
 
     // Verify pediatric categories and 150+ terms seeded automatically
     const catRes = await app.inject({ method: 'GET', url: '/api/glossary/categories' });

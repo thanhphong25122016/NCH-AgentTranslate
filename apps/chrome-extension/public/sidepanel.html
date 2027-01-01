@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NCH-AgentTranslate Side Panel</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="sp-root">
+      <!-- Top Header -->
+      <header class="sp-header">
+        <div class="sp-brand">
+          <img src="icons/icon-32.png" alt="NCH" class="sp-icon" />
+          <div>
+            <div class="sp-title">NCH-AgentTranslate <span class="sp-ver" id="sp-version">v1.8.0</span></div>
+            <div class="sp-sub" id="sp-sync-info">GitHub Pages · Chưa đồng bộ</div>
+          </div>
+        </div>
+        <div class="sp-header-actions">
+          <button type="button" id="sp-btn-sync" class="sp-mini-btn" title="Đồng bộ ngay từ Web / Máy chủ">↻</button>
+          <button type="button" id="sp-btn-web" class="sp-mini-btn" title="Mở trang Web NCH-AgentTranslate">🌐 Web</button>
+        </div>
+      </header>
+
+      <!-- Auth / Error Notice -->
+      <div id="sp-notice" class="sp-notice hidden"></div>
+
+      <!-- Always-visible Live Tab Capture Controls -->
+      <section class="sp-capture-card">
+        <div class="sp-lang-row">
+          <select id="sp-source" aria-label="Ngôn ngữ nguồn">
+            <option value="en">Tiếng Anh (EN)</option>
+            <option value="fr">Tiếng Pháp (FR)</option>
+            <option value="zh">Tiếng Trung (ZH)</option>
+            <option value="ja">Tiếng Nhật (JA)</option>
+            <option value="vi">Tiếng Việt (VI)</option>
+          </select>
+          <button type="button" id="sp-swap" class="sp-swap-btn" title="Đảo chiều ngôn ngữ">⇄</button>
+          <select id="sp-target" aria-label="Ngôn ngữ đích">
+            <option value="vi">Tiếng Việt (VI)</option>
+            <option value="en">Tiếng Anh (EN)</option>
+            <option value="fr">Tiếng Pháp (FR)</option>
+            <option value="zh">Tiếng Trung (ZH)</option>
+            <option value="ja">Tiếng Nhật (JA)</option>
+          </select>
+        </div>
+
+        <div class="sp-capture-btns">
+          <button type="button" id="sp-btn-capture" class="sp-btn sp-btn-primary">
+            🎙 Bắt đầu dịch Tab này
+          </button>
+          <button type="button" id="sp-btn-flush" class="sp-btn sp-btn-secondary hidden" title="Chốt và dịch ngay câu đang nói">
+            ⚡ Dịch ngay
+          </button>
+        </div>
+
+        <div class="sp-meter-wrap" id="sp-meter-wrap">
+          <div class="sp-meter-label">
+            <span id="sp-status-text">Sẵn sàng thu âm Tab (YouTube, Meet, Zoom, Teams)</span>
+            <span id="sp-model-badge" class="sp-model-pill"></span>
+          </div>
+          <div class="sp-meter-track">
+            <div id="sp-meter-fill" class="sp-meter-fill"></div>
+            <div id="sp-meter-thresh" class="sp-meter-thresh" title="Ngưỡng lọc ồn nền"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Navigation Tabs -->
+      <nav class="sp-tabs" role="tablist">
+        <button type="button" class="sp-tab sp-tab--active" data-tab="live">Phụ đề trực tiếp</button>
+        <button type="button" class="sp-tab" data-tab="controls">Chế độ AI &amp; Nhịp nghe</button>
+        <button type="button" class="sp-tab" data-tab="settings">Kết nối &amp; Phụ đề</button>
+      </nav>
+
+      <!-- TAB 1: LIVE TRANSCRIPT -->
+      <main class="sp-panel" id="panel-live">
+        <div class="sp-toolbar">
+          <button type="button" id="sp-overlay-toggle" class="sp-chip sp-chip--active">Phụ đề nổi: Bật</button>
+          <button type="button" id="sp-overlay-bilingual" class="sp-chip sp-chip--active">Song ngữ</button>
+          <button type="button" id="sp-font-down" class="sp-chip">A-</button>
+          <button type="button" id="sp-font-up" class="sp-chip">A+</button>
+          <div style="flex:1"></div>
+          <button type="button" id="sp-copy-all" class="sp-chip" title="Sao chép toàn bộ bản dịch">📋 Chép</button>
+          <button type="button" id="sp-clear-feed" class="sp-chip" title="Xóa lịch sử phụ đề phiên này">🗑</button>
+        </div>
+
+        <div id="sp-feed" class="sp-feed">
+          <div class="sp-empty">
+            Bấm <strong>"Bắt đầu dịch Tab này"</strong> (hoặc bấm biểu tượng NCH trên thanh Chrome) để hiện phụ đề Y khoa song ngữ ngay trên YouTube, Google Meet, Zoom Web hoặc MS Teams.<br /><br />
+            Mẹo: Bôi đen bất kỳ đoạn chữ nước ngoài nào trên trang web → bấm nút nổi <strong>✨ Dịch Y khoa NCH</strong> hoặc chuột phải <em>"Dịch bằng NCH-AgentTranslate"</em>.
+          </div>
+        </div>
+      </main>
+
+      <!-- TAB 2: AI QUALITY MODE, GROQ WHISPER, VAD PACE & HOTWORDS -->
+      <main class="sp-panel hidden" id="panel-controls">
+        <!-- 1. Quality Mode -->
+        <section class="sp-section">
+          <div class="sp-sec-title">1. Chế độ dịch 1 chạm (KingOfAPI &amp; Đa hãng AI)</div>
+          <div class="sp-grid-2" id="sp-quality-grid">
+            <button type="button" class="sp-mode-card" data-quality="fast">
+              <strong>⚡ Nhanh</strong>
+              <span data-quality-model="fast">claude-haiku-5-5</span>
+            </button>
+            <button type="button" class="sp-mode-card" data-quality="academic">
+              <strong>🎓 Học thuật</strong>
+              <span data-quality-model="academic">claude-sonnet-5-5</span>
+            </button>
+            <button type="button" class="sp-mode-card" data-quality="executive">
+              <strong>🏛 Trang trọng</strong>
+              <span data-quality-model="executive">gpt-6.3-astra</span>
+            </button>
+            <button type="button" class="sp-mode-card" data-quality="custom_model">
+              <strong>🔑 Theo Key</strong>
+              <span data-quality-model="custom_model">Model gốc</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- 2. Groq Whisper & STT -->
+        <section class="sp-section">
+          <div class="sp-sec-title">2. Bộ nghe giọng nói (STT) &amp; Groq Whisper</div>
+          <div class="sp-seg-3" id="sp-stt-seg">
+            <button type="button" class="sp-seg-btn" data-stt="groq">Groq Whisper</button>
+            <button type="button" class="sp-seg-btn" data-stt="gemini">Gemini</button>
+            <button type="button" class="sp-seg-btn" data-stt="openai">OpenAI</button>
+          </div>
+          <label class="sp-check">
+            <input type="checkbox" id="sp-groq-enabled" />
+            <span>Bật <strong>Groq Whisper</strong> (<code>whisper-large-v3-turbo</code> · ~0.4s/câu) <em id="sp-groq-hint"></em></span>
+          </label>
+          <label class="sp-check">
+            <input type="checkbox" id="sp-groq-fallback" />
+            <span>Tự chuyển sang Groq khi Gemini/OpenAI chậm hoặc quá tải</span>
+          </label>
+          <div class="sp-inline-row" id="sp-slow-row">
+            <span>Ngưỡng chậm:</span>
+            <button type="button" class="sp-chip" data-slow="2500">2.5s</button>
+            <button type="button" class="sp-chip" data-slow="3500">3.5s</button>
+            <button type="button" class="sp-chip" data-slow="5000">5.0s</button>
+          </div>
+          <label class="sp-check">
+            <input type="checkbox" id="sp-single-pass" />
+            <span>Dịch gộp <strong>1 lượt Gemini Audio</strong> (giảm ~40–50% độ trễ)</span>
+          </label>
+        </section>
+
+        <!-- 3. Speech Pace & Noise Sensitivity -->
+        <section class="sp-section">
+          <div class="sp-sec-title">3. Nhịp nghe (Smart VAD) &amp; Lọc ồn</div>
+          <div class="sp-seg-3" id="sp-pace-seg">
+            <button type="button" class="sp-seg-btn" data-pace="fast">Nhanh (0.65s)</button>
+            <button type="button" class="sp-seg-btn" data-pace="balanced">Cân bằng (1.05s)</button>
+            <button type="button" class="sp-seg-btn" data-pace="slow">Báo cáo (1.65s)</button>
+          </div>
+          <div class="sp-seg-3" id="sp-noise-seg" style="margin-top:6px">
+            <button type="button" class="sp-seg-btn" data-noise="quiet">Phòng kín</button>
+            <button type="button" class="sp-seg-btn" data-noise="normal">Lọc ồn chuẩn</button>
+            <button type="button" class="sp-seg-btn" data-noise="noisy">Hội trường ồn</button>
+          </div>
+          <label class="sp-check" style="margin-top:6px">
+            <input type="checkbox" id="sp-tts-enabled" />
+            <span>Đọc giọng nói bản dịch (TTS)</span>
+          </label>
+        </section>
+
+        <!-- 4. Session Hotwords -->
+        <section class="sp-section">
+          <div class="sp-sec-title">4. Từ khóa phiên &amp; Tên riêng (Session Hotwords)</div>
+          <textarea
+            id="sp-hotwords"
+            rows="3"
+            class="sp-textarea"
+            placeholder="VD: Bệnh viện Nhi Trung ương, GS.TS Trần Minh Điển, Tetralogy of Fallot, ECMO, PICU..."
+          ></textarea>
+          <div class="sp-inline-row" style="justify-content:space-between;margin-top:6px">
+            <span class="sp-hint">Đồng bộ tức thì về bản Web &amp; bộ nghe/dịch.</span>
+            <button type="button" id="sp-save-hotwords" class="sp-btn sp-btn-primary sp-btn-sm">
+              Áp dụng ngay
+            </button>
+          </div>
+        </section>
+      </main>
+
+      <!-- TAB 3: CONNECTION, SERVER SWITCH & OVERLAY OPTIONS -->
+      <main class="sp-panel hidden" id="panel-settings">
+        <section class="sp-section">
+          <div class="sp-sec-title">Nguồn kết nối (GitHub Pages / Máy chủ nội bộ)</div>
+          <div class="sp-hint" style="margin-bottom:8px">
+            Mặc định đồng bộ với <strong>GitHub Pages</strong> (<code>thanhphong25122016.github.io/NCH-AgentTranslate/</code>). Để trống ô bên dưới nếu dùng GitHub Pages; nhập địa chỉ nếu kết nối Máy chủ nội bộ bệnh viện.
+          </div>
+          <input
+            type="url"
+            id="sp-server-url"
+            class="sp-input"
+            placeholder="Để trống = GitHub Pages · VD: https://translate.benhviennhi.org.vn"
+          />
+          <div class="sp-inline-row" style="margin-top:8px">
+            <button type="button" id="sp-save-server" class="sp-btn sp-btn-primary sp-btn-sm">
+              Lưu &amp; Kết nối
+            </button>
+            <button type="button" id="sp-reset-ghpages" class="sp-btn sp-btn-secondary sp-btn-sm">
+              Dùng GitHub Pages
+            </button>
+          </div>
+          <div id="sp-server-msg" class="sp-hint" style="margin-top:6px"></div>
+        </section>
+
+        <section class="sp-section">
+          <div class="sp-sec-title">Phụ đề nổi &amp; Dịch chữ bôi đen</div>
+          <label class="sp-check">
+            <input type="checkbox" id="sp-opt-overlay" />
+            <span>Hiện Lớp phụ đề nổi phía dưới trang web khi đang dịch Tab</span>
+          </label>
+          <label class="sp-check">
+            <input type="checkbox" id="sp-opt-bilingual" />
+            <span>Hiển thị Song ngữ (cả câu gốc + bản dịch)</span>
+          </label>
+          <label class="sp-check">
+            <input type="checkbox" id="sp-opt-selection-pill" />
+            <span>Hiện nút nổi nhỏ khi bôi đen chữ nước ngoài (chuột phải luôn hoạt động)</span>
+          </label>
+          <label class="sp-check">
+            <input type="checkbox" id="sp-opt-passthrough" />
+            <span>Giữ nguyên âm thanh gốc của Tab phát ra loa/tai nghe</span>
+          </label>
+          <div style="margin-top:8px">
+            <button type="button" id="sp-reset-pos" class="sp-btn sp-btn-secondary sp-btn-sm">
+              Đặt lại vị trí khung phụ đề
+            </button>
+          </div>
+        </section>
+
+        <section class="sp-section">
+          <div class="sp-sec-title">Tài khoản, Từ điển &amp; Bảo mật</div>
+          <div id="sp-account-summary" class="sp-hint"></div>
+          <div style="margin-top:8px">
+            <button type="button" id="sp-open-web-settings" class="sp-btn sp-btn-secondary sp-btn-sm">
+              ⚙ Mở Web quản lý Tài khoản / API Key / Từ điển Y khoa
+            </button>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

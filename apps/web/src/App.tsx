@@ -87,6 +87,7 @@ import {
   api,
   detectRuntimeMode,
   getAuthToken,
+  getStoredServerUrl,
   resolveWsUrl,
   type RuntimeMode,
 } from './lib/api';
@@ -101,8 +102,17 @@ import {
   type VadUtteranceCollector,
 } from './lib/audioCapture';
 import { StreamingAudioPlayer } from './lib/audioPlayer';
+import {
+  attachExtensionSyncListener,
+  publishWebSyncSnapshot,
+  type ExtensionToWebSettingsPatch,
+} from './lib/extensionSync';
 import { renderHighlightedMedicalText } from './lib/highlight';
-import { getNativeShellKind } from './lib/nativeHttp';
+import {
+  getNativeShellKind,
+  onExtensionBridgeChange,
+  type NativeShellKind,
+} from './lib/nativeHttp';
 import {
   attachPresenterHostChannel,
   openPresenterWindow,
@@ -110,6 +120,7 @@ import {
   type PresenterSyncState,
 } from './lib/presenterSync';
 import {
+  exportStandaloneKeyPoolForExtension,
   markStandaloneKeyFailure,
   markStandaloneKeySuccess,
   openBrowserGeminiLiveSocket,
@@ -185,6 +196,7 @@ const InterpreterWorkspace: React.FC = () => {
   const [categories, setCategories] = useState<GlossaryCategory[]>([]);
   const [serverOnline, setServerOnline] = useState(true);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>('server');
+  const [nativeShellKind, setNativeShellKind] = useState<NativeShellKind>(() => getNativeShellKind());
 
   // Auth & RBAC state
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
@@ -1711,6 +1723,118 @@ const InterpreterWorkspace: React.FC = () => {
     }
   };
 
+  // 2-Way Chrome Extension Sync (v1.8.0):
+  // - Pushes account, AI settings, runtime key pool (authenticated only), hotwords & medical glossary to Extension.
+  // - Receives live settings patches from Chrome Side Panel (Haiku/Sonnet/GPT-Astra, Groq Whisper, VAD pace, Hotwords).
+  const extensionSyncHandlersRef = useRef<{
+    pushSnapshot: () => Promise<void>;
+    applyPatch: (patch: ExtensionToWebSettingsPatch) => void;
+  }>({
+    pushSnapshot: async () => undefined,
+    applyPatch: () => undefined,
+  });
+
+  extensionSyncHandlersRef.current = {
+    pushSnapshot: async () => {
+      if (getNativeShellKind() !== 'extension') return;
+      const latestSettings = settings ?? (await api.getSettings().catch(() => null));
+      if (!latestSettings) return;
+      const token = getAuthToken();
+      const [terms, standaloneKeys] = await Promise.all([
+        api.listTerms({ enabledOnly: true }).catch(() => []),
+        runtimeMode === 'standalone' && token
+          ? exportStandaloneKeyPoolForExtension(token).catch(() => ({}))
+          : Promise.resolve(undefined),
+      ]);
+      const basePath = `${window.location.origin}${window.location.pathname.replace(/\/[^/]*\.html$/i, '/')}`;
+      publishWebSyncSnapshot({
+        syncedAt: Date.now(),
+        webOrigin: window.location.origin,
+        webUrl: basePath,
+        runtimeMode,
+        serverUrl: getStoredServerUrl(),
+        authToken: token,
+        user: currentUser,
+        needsAdminSetup,
+        settings: latestSettings,
+        glossaryTerms: terms,
+        standaloneKeys,
+      });
+    },
+    applyPatch: (patch) => {
+      const hasRuntimePatch =
+        patch.sttProvider !== undefined ||
+        patch.groqSttEnabled !== undefined ||
+        patch.groqSttAutoFallback !== undefined ||
+        patch.sttSlowThresholdMs !== undefined ||
+        patch.translationQualityMode !== undefined ||
+        patch.singlePassGeminiAudio !== undefined ||
+        patch.sessionHotwords !== undefined;
+      if (hasRuntimePatch) {
+        handleRuntimeConfigChange({
+          sttProvider: patch.sttProvider,
+          groqSttEnabled: patch.groqSttEnabled,
+          groqSttAutoFallback: patch.groqSttAutoFallback,
+          sttSlowThresholdMs: patch.sttSlowThresholdMs,
+          translationQualityMode: patch.translationQualityMode,
+          singlePassGeminiAudio: patch.singlePassGeminiAudio,
+          sessionHotwords: patch.sessionHotwords,
+        });
+      }
+      const hasAudioPatch =
+        patch.speechPacePreset !== undefined ||
+        patch.silencePauseMs !== undefined ||
+        patch.maxUtteranceMs !== undefined ||
+        patch.noiseSensitivity !== undefined ||
+        patch.enableTts !== undefined ||
+        patch.ttsRate !== undefined;
+      if (hasAudioPatch) {
+        handleAudioConfigChange({
+          speechPacePreset: patch.speechPacePreset,
+          silencePauseMs: patch.silencePauseMs,
+          maxUtteranceMs: patch.maxUtteranceMs,
+          noiseSensitivity: patch.noiseSensitivity,
+          enableTts: patch.enableTts,
+          ttsRate: patch.ttsRate,
+        });
+      }
+    },
+  };
+
+  useEffect(() => {
+    const unsubShell = onExtensionBridgeChange(() => {
+      setNativeShellKind(getNativeShellKind());
+      void extensionSyncHandlersRef.current.pushSnapshot();
+    });
+    const unsubSync = attachExtensionSyncListener({
+      onBridgeReady: () => {
+        setNativeShellKind(getNativeShellKind());
+        void extensionSyncHandlersRef.current.pushSnapshot();
+      },
+      onSyncRequested: () => {
+        void extensionSyncHandlersRef.current.pushSnapshot();
+      },
+      onSettingsPatchFromExtension: (patch) => {
+        extensionSyncHandlersRef.current.applyPatch(patch);
+      },
+    });
+    const onSyncNeeded = () => {
+      void extensionSyncHandlersRef.current.pushSnapshot();
+    };
+    window.addEventListener('nch:sync-extension-needed', onSyncNeeded);
+    return () => {
+      unsubShell();
+      unsubSync();
+      window.removeEventListener('nch:sync-extension-needed', onSyncNeeded);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (nativeShellKind === 'extension' && settings) {
+      void extensionSyncHandlersRef.current.pushSnapshot();
+    }
+  }, [nativeShellKind, settings, currentUser?.id, currentUser?.role, needsAdminSetup, runtimeMode]);
+
   const handleToggleTts = () => {
     handleAudioConfigChange({ enableTts: !enableTts });
   };
@@ -1856,11 +1980,13 @@ const InterpreterWorkspace: React.FC = () => {
             className={`status-chip ${serverOnline ? '' : 'status-chip--offline'}`}
             title={
               runtimeMode === 'standalone'
-                ? getNativeShellKind() === 'desktop'
+                ? nativeShellKind === 'desktop'
                   ? 'Ứng dụng Desktop Windows/macOS — kết nối Native HTTP không bị chặn CORS'
-                  : getNativeShellKind() === 'mobile'
+                  : nativeShellKind === 'mobile'
                     ? 'Ứng dụng Mobile Android/iOS — kết nối Native HTTP không bị chặn CORS'
-                    : 'Đang chạy trên Trình duyệt Web (GitHub Pages)'
+                    : nativeShellKind === 'extension'
+                      ? 'Chrome Extension NCH-AgentTranslate — kết nối trực tiếp không bị chặn CORS & đồng bộ 2 chiều'
+                      : 'Đang chạy trên Trình duyệt Web (GitHub Pages)'
                 : 'Trạng thái máy chủ trung tâm'
             }
           >
@@ -1869,11 +1995,13 @@ const InterpreterWorkspace: React.FC = () => {
               ? lastLatencyMs
                 ? `${lastLatencyMs}ms · Kết nối tốt`
                 : runtimeMode === 'standalone'
-                  ? getNativeShellKind() === 'desktop'
+                  ? nativeShellKind === 'desktop'
                     ? 'Ứng dụng Desktop (Không CORS)'
-                    : getNativeShellKind() === 'mobile'
+                    : nativeShellKind === 'mobile'
                       ? 'Ứng dụng Mobile (Không CORS)'
-                      : 'Chạy trên Web (Trình duyệt)'
+                      : nativeShellKind === 'extension'
+                        ? 'Chrome Extension (Không CORS)'
+                        : 'Chạy trên Web (Trình duyệt)'
                   : 'Máy chủ sẵn sàng'
               : 'Mất kết nối server'}
           </span>

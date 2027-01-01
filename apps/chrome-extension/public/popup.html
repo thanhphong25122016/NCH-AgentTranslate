@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NCH-AgentTranslate</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup-root">
+      <header class="popup-header">
+        <div class="brand">
+          <img src="icons/icon-32.png" alt="NCH" class="brand-icon" />
+          <div>
+            <div class="brand-title">NCH-AgentTranslate</div>
+            <div class="brand-sub" id="sync-meta">v1.8.0 · Phiên dịch AI Y khoa</div>
+          </div>
+        </div>
+        <span class="pill" id="auth-pill">Chưa đồng bộ</span>
+      </header>
+
+      <div id="alert-box" class="alert hidden"></div>
+
+      <section class="card">
+        <div class="lang-row">
+          <select id="select-source" aria-label="Ngôn ngữ nguồn">
+            <option value="en">Tiếng Anh (EN)</option>
+            <option value="fr">Tiếng Pháp (FR)</option>
+            <option value="zh">Tiếng Trung (ZH)</option>
+            <option value="ja">Tiếng Nhật (JA)</option>
+            <option value="vi">Tiếng Việt (VI)</option>
+          </select>
+          <button type="button" id="btn-swap-lang" class="btn-icon" title="Đảo chiều ngôn ngữ">⇄</button>
+          <select id="select-target" aria-label="Ngôn ngữ đích">
+            <option value="vi">Tiếng Việt (VI)</option>
+            <option value="en">Tiếng Anh (EN)</option>
+            <option value="fr">Tiếng Pháp (FR)</option>
+            <option value="zh">Tiếng Trung (ZH)</option>
+            <option value="ja">Tiếng Nhật (JA)</option>
+          </select>
+        </div>
+
+        <button type="button" id="btn-toggle-capture" class="btn btn-primary btn-block">
+          🎙 Bắt đầu dịch âm thanh Tab này
+        </button>
+
+        <div class="capture-info hidden" id="capture-info">
+          <span class="live-dot"></span>
+          <span id="capture-status">Đang dịch...</span>
+        </div>
+      </section>
+
+      <section class="actions-grid">
+        <button type="button" id="btn-open-sidepanel" class="btn btn-secondary">
+          ◫ Mở Thanh bên (Side Panel)
+        </button>
+        <button type="button" id="btn-toggle-overlay" class="btn btn-secondary">
+          💬 Phụ đề nổi: Bật
+        </button>
+      </section>
+
+      <footer class="popup-footer">
+        <button type="button" id="btn-open-web" class="link-btn">
+          🌐 Mở Web NCH-AgentTranslate
+        </button>
+        <button type="button" id="btn-sync-now" class="link-btn">
+          ↻ Đồng bộ
+        </button>
+      </footer>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

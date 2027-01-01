@@ -31,7 +31,11 @@ import {
   type UserAccount,
 } from '@nch/shared';
 import { api, getRuntimeMode } from '../lib/api';
-import { getNativeShellKind, isNativeNoCorsShell } from '../lib/nativeHttp';
+import {
+  getNativeShellKind,
+  onExtensionBridgeChange,
+  type NativeShellKind,
+} from '../lib/nativeHttp';
 
 const ADMIN_PROVIDER_ORDER: AIProviderId[] = [
   'custom',
@@ -183,10 +187,16 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
   sectionMode = 'both',
 }) => {
   const isStandalone = getRuntimeMode() === 'standalone';
-  const isNativeApp = isNativeNoCorsShell();
-  const shellKind = getNativeShellKind();
+  const [shellKind, setShellKind] = useState<NativeShellKind>(() => getNativeShellKind());
+  const isNativeApp = shellKind !== 'web';
   const isStaticWebBrowser = isStandalone && !isNativeApp;
   const isAdmin = currentUser?.role === 'admin';
+
+  useEffect(() => {
+    return onExtensionBridgeChange(() => {
+      setShellKind(getNativeShellKind());
+    });
+  }, []);
 
   const [pool, setPool] = useState<ApiKeyPoolOverview | null>(null);
   const [loading, setLoading] = useState(false);
@@ -730,8 +740,9 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     <strong>Lưu ý quan trọng khi chạy trên Trình duyệt Web (github.io):</strong>{' '}
                     Các cổng ngoài như <code>kingofapi.store</code> thường chặn kết nối trực tiếp từ
                     trình duyệt (lỗi CORS <code>Failed to fetch</code>). Để dùng{' '}
-                    <strong>KingOfAPI không bị chặn CORS</strong>, bạn chỉ cần mở bằng{' '}
-                    <strong>Ứng dụng cài đặt Windows (.exe) hoặc Android (.apk) v1.7.0</strong>!
+                    <strong>KingOfAPI không bị chặn CORS</strong>, bạn chỉ cần cài{' '}
+                    <strong>Chrome Extension NCH-AgentTranslate v1.8.0</strong> (dùng ngay trên Web)
+                    hoặc mở <strong>App Windows (.exe) / macOS (.dmg) / Android (.apk) v1.8.0</strong>!
                   </div>
                   <a
                     href={RELEASES_URL}
@@ -740,7 +751,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                     className="btn btn--primary btn--sm"
                     style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}
                   >
-                    <Download size={13} /> Tải bản Windows / APK v1.7.0
+                    <Download size={13} /> Tải Extension / App v1.8.0
                   </a>
                 </div>
               )}
@@ -1144,17 +1155,20 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
           <span>
             <CheckCircle2 size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
             <strong>
-              Ứng dụng Cài đặt {shellKind === 'desktop' ? 'Windows / macOS' : 'Android / iOS'} (Native HTTP):
+              {shellKind === 'extension'
+                ? 'Chrome Extension NCH-AgentTranslate (Không CORS):'
+                : `Ứng dụng Cài đặt ${shellKind === 'desktop' ? 'Windows / macOS' : 'Android / iOS'} (Native HTTP):`}
             </strong>{' '}
             {isAdmin ? (
               <>
                 Đã bật kết nối trực tiếp không bị trình duyệt chặn CORS — hỗ trợ hoàn hảo{' '}
-                <strong>KingOfAPI (Gemini Neon, Claude)</strong>, OpenRouter, Gemini, OpenAI, Grok!
+                <strong>KingOfAPI (Haiku 5.5, Sonnet 5.5, GPT 6.3 Astra)</strong>, Groq Whisper,
+                OpenRouter, Gemini, OpenAI, Claude, Grok!
               </>
             ) : (
               <>
-                Kết nối trực tiếp ổn định tới các nhà cung cấp AI chính thức (Google Gemini, OpenAI,
-                Anthropic Claude, xAI Grok) hoặc Máy chủ Bệnh viện.
+                Kết nối trực tiếp ổn định tới các nhà cung cấp AI chính thức (Google Gemini, Groq,
+                OpenAI, Anthropic Claude, xAI Grok) hoặc Máy chủ Bệnh viện.
               </>
             )}
           </span>
@@ -1168,7 +1182,7 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
             {isAdmin ? (
               <>
                 <strong>Chế độ Web trên Trình duyệt:</strong> Phù hợp dùng ngay với{' '}
-                <strong>Google Gemini chính hãng</strong>. Nếu bạn dùng{' '}
+                <strong>Google Gemini / Groq chính hãng</strong>. Nếu bạn dùng{' '}
                 <strong>API bên thứ 3 (KingOfAPI...)</strong> bị trình duyệt chặn CORS, hãy cài{' '}
                 <a
                   href={RELEASES_URL}
@@ -1176,15 +1190,15 @@ export const ApiKeyPoolPanel: React.FC<ApiKeyPoolPanelProps> = ({
                   rel="noreferrer"
                   style={{ color: '#1d4ed8', fontWeight: 700 }}
                 >
-                  bản Windows (.exe) hoặc Android (.apk) v1.7.0
+                  Chrome Extension hoặc App Windows/macOS/Android v1.8.0
                 </a>{' '}
                 hoặc nhập địa chỉ Máy chủ nội bộ ở phía trên.
               </>
             ) : (
               <>
                 <strong>Chế độ Web trên Trình duyệt:</strong> Hỗ trợ kết nối trực tiếp với các hãng AI
-                chính thức (Google Gemini, OpenAI, Anthropic Claude, xAI Grok) hoặc kết nối Máy chủ
-                Bệnh viện ở phía trên.
+                chính thức (Google Gemini, Groq, OpenAI, Anthropic Claude, xAI Grok) hoặc kết nối Máy
+                chủ Bệnh viện ở phía trên.
               </>
             )}
           </span>
